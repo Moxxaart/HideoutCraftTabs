@@ -1,56 +1,56 @@
 # Hideout Craft Tabs
 
-У вас огромное количество рецептов на верстаке или вы замечаете фризы (от прогрузки рецептов) при открытии любой станции в убежище - тогда этот мод для вас.
-Hideout Craft Tabs заменяет длинный список крафтов в убежище компактной сеткой. Слева - прокручиваемые фильтры по категориям предметов (как в схроне), пустые категории автоматически скрываются. 
-Сверху расположены цветные вкладки, по которым можно с помощью drag&drop разложить рецепты. 
-Вы можете создавать новые вкладки, менять вкладки (перетаскиванием) местами, изменять им название или цвет. Ну и удалять их естественно. Можно отобразить все имеющиеся рецепты на станции, можно отобразить только те которые еще не расположены ни в одной вкладке. Можно перетаскивать рецепты из вкладки в вкладку или удалять из них.
-При открытии станции - открывается последняя открытая вкладка, что позволяет избежать фризов при попытке игры подгрузить все имеющиеся рецепты разом. У каждой станции - свои вкладки.
-Есть поиск по текущей вкладке (либо по всем рецептам если открыты Все рецепты), можно искать по названию получаемого предмета, по названию компонентов, либо сразу везде.
-Есть настройка отключающая приближение камеры к станции, для тех кого это раздражает или вызывает лаги.
-Встроена поддержка Price Index (если он у вас установлен) - прям в верстаке отображается цена/цвет получаемого в крафте предмета. 
+If you have a huge number of recipes at your workbench or notice stutters while recipes load when you open a hideout station, this mod is for you.
 
-![Верстак с сеткой рецептов, вкладками и фильтрами](Screenshots/Full.PNG)
+Hideout Craft Tabs replaces the long crafting list with a compact grid. On the left are scrollable item category filters like the ones in your stash. Empty categories are hidden automatically. Above the grid are colored tabs where you can organize recipes by drag and drop.
 
-## Установка
+You can create, reorder, rename, recolor, and delete tabs. View all recipes at a station or just the ones you haven't assigned to a tab yet. Drag recipes between tabs or remove them from a tab altogether.
 
-1. Скачайте архив `HideoutCraftTabs-0.4.19-SPT-4.1.6.zip`. [GitHub Releases](https://github.com/Moxxaart/HideoutCraftTabs/releases)
-2. Закройте игру и распакуйте архив в корневую папку **SPT 4.1.6**, объединив папки `BepInEx`.
-3. Запустите игру и откройте любую станцию с рецептами крафта в убежище.
-## Как пользоваться
+Each station has its own tabs and remembers the last custom tab you opened. Returning directly to that tab can reduce stutters from loading the full recipe list at once.
 
-- Нажмите **+**, чтобы создать вкладку. Щёлкните по вкладке правой кнопкой мыши, чтобы переименовать её, сменить цвет или удалить. Чтобы изменить порядок вкладок, перетащите их.
-- Перетащите рецепт на нужную вкладку. Чтобы убрать рецепт из вкладки, щёлкните по нему правой кнопкой мыши и выберите **«Убрать из вкладки»**. Через меню **▾** можно открыть список **«Без вкладки»** или посмотреть **все** рецепты станции.
-- Выберите категорию слева или включите **«Избранное»** и **«Доступные»**. Последний фильтр оставляет рецепты, для которых есть необходимые компоненты.
-- Поиск работает в текущем списке. По умолчанию он ищет по названию результата. Через шестерёнку можно переключиться на поиск по компонентам или выбрать **«Полный»**, чтобы искать по обоим.
-- Нажмите на рецепт, чтобы открыть его карточку со списком компонентов и кнопкой запуска крафта. При наведении на рецепт можно увидеть компоненты, результат и время изготовления. В обзоре убежища наведение на работающую станцию показывает прогресс и оставшееся время.
+Search within the current tab, or across all recipes when **All** is selected. You can search by the name of the crafted item, by ingredient name, or by both. If the camera zoom bothers you or causes lag, you can turn it off. If you have Price Index installed, the workbench grid can also display the price and color of the crafted item.
 
-[GIF с демонстрацией интерфейса](Screenshots/1.gif) · [Редактор вкладки](Screenshots/New_tab.PNG) · [Меню поиска](Screenshots/Search.PNG) · [Подсказка о ходе крафта](Screenshots/PopUpHintOnArea.png)
+![Workbench with the recipe grid, custom tabs, and filters](Screenshots/Full.PNG)
 
-## Настройки
+## Installation
 
-Откройте **F12 → Hideout Craft Tabs**. Здесь можно настроить размеры сетки и вкладок, палитру, цвета и прозрачность фона, задержку и размер подсказок. 
-Чтобы открыть станцию без приближения камеры, включите **«Открывать станции без приближения»**. 
-Изменения размеров и фона сетки применяются при следующем открытии станции.
+1. Download `HideoutCraftTabs-0.4.19-SPT-4.1.6.zip`. [GitHub Releases](https://github.com/Moxxaart/HideoutCraftTabs/releases)
+2. Close the game and extract the archive into your **SPT 4.1.6** root folder, merging the `BepInEx` folders.
+3. Start the game and open any hideout station with crafting recipes.
 
-Файл настроек находится в `BepInEx/config/com.moxxaart.hideoutcrafttabs.cfg`, а вкладки сохраняются по профилям в `BepInEx/config/HideoutCraftTabs/`.
+## How to use
 
-[Убежище, сетка и вкладки](Screenshots/Setting1.PNG) · [Цвета и фон](Screenshots/Setting2.PNG) · [Подсказки и совместимость](Screenshots/Setting3.PNG)
+- Click **+** to create a tab. Right-click a tab to rename it, change its color, or delete it. Drag tabs to reorder them.
+- Drag a recipe onto a tab. To remove it from a tab, right-click the recipe and choose **Remove from tab**. Open **▾** to see **Unassigned** or **All** recipes at the station.
+- Choose a category on the left or turn on **Favorites** and **Available**. **Available** shows recipes for which you have the required ingredients.
+- Search works within the current list and looks for the crafted item's name by default. Use the gear button to switch to **Components** or choose **Full** to search both.
+- Click a recipe to open its crafting panel with the ingredient list and the button to start crafting. Hover over a recipe to see its ingredients, result, and craft time. From the hideout overview, hover over a station with an active craft to see its progress and remaining time.
 
-## Локализация
+[Interface demo GIF](Screenshots/1.gif) · [Tab editor](Screenshots/New_tab.PNG) · [Search menu](Screenshots/Search.PNG) · [Crafting progress tooltip](Screenshots/PopUpHintOnArea.png)
 
-В архив включены английский и русский переводы. Мод выбирает перевод по языку игры. Файлы находятся в `BepInEx/plugins/HideoutCraftTabs/locales/`.
+## Settings
 
-Чтобы добавить язык, скопируйте `en.json` из этой папки и назовите копию кодом языка игры, например `de.json`. Переведите значения, сохранив ключи, и запишите файл в UTF-8. Региональный файл, например `pt-br.json`, может переопределять отдельные строки из `pt.json`. Для пропущенных строк используется английский. Чтобы применить правки, перезапустите игру.
+Open **F12 → Hideout Craft Tabs** to adjust grid and tab sizes, the color palette, background colors and opacity, and tooltip delay and size. Enable **Open stations without zooming** to skip the camera zoom. Grid size and background changes apply the next time you open a station.
 
-## Совместимость
+Settings are stored in `BepInEx/config/com.moxxaart.hideoutcrafttabs.cfg`. Tabs are saved per profile in `BepInEx/config/HideoutCraftTabs/`.
 
-- **Price Index** — при включённых метках сетка показывает цену за одну единицу результата крафта. Цена и фон предметов настраиваются отдельно.
-- Опция **«Применять цвета предметов к ячейкам»** использует цвета шаблонов предметов, включая изменения от модов вроде ODT.
-- **Usable Crafting** и **Hideout We Deserve UI Improvements** меняют тот же экран крафта. Для экрана крафта лучше выбрать только один мод.
-- Мод проверялся в одиночной игре с установленной **Fika 2.4.6**. Совместная игра с другим игроком пока не проверялась.
+[Hideout, grid, and tabs](Screenshots/Setting1.PNG) · [Colors and backgrounds](Screenshots/Setting2.PNG) · [Tooltips and compatibility](Screenshots/Setting3.PNG)
 
-## Сборка и лицензия
+## Localization
 
-Для сборки нужны .NET 10 SDK и локальная установка SPT 4.1.6. [Инструкция по сборке](docs/Build.md)
+The release includes English and Russian translations. The mod follows the game's language and reads its translations from `BepInEx/plugins/HideoutCraftTabs/locales/`.
 
-Автор — Moxxaart. Мод распространяется по лицензии MIT. Можете использовать код в своих проектах на условиях лицензии. Я использовал генеративный ИИ при написании и доработке части кода и документации. [Лицензия MIT](LICENSE.md)
+To add a language, copy `en.json` in that folder and name the copy using the game's language code, such as `de.json`. Translate the values, keep the keys intact, and save the file as UTF-8. A regional file such as `pt-br.json` can override individual strings from `pt.json`. Missing strings fall back to English. Restart the game to apply your changes.
+
+## Compatibility
+
+- **Price Index** displays the price per unit of the crafted item when its item tags are enabled. Prices and item backgrounds have separate settings.
+- **Use item background colors** uses item template colors, including changes made by mods such as ODT.
+- **Usable Crafting** and **Hideout We Deserve UI Improvements** change the same crafting screen. Use one crafting UI mod at a time.
+- I tested the mod in solo play with **Fika 2.4.6** installed. Co-op with another player is untested.
+
+## Build and license
+
+You'll need the .NET 10 SDK and a local SPT 4.1.6 installation. [Build instructions](docs/Build.md)
+
+Created by Moxxaart and released under the MIT License. You're welcome to use the code in your own projects under the license terms. I used generative AI to help write and revise parts of the code and documentation. [MIT License](LICENSE.md)
