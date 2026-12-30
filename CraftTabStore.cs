@@ -1,127 +1,121 @@
-#nullable disable
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using BepInEx;
 using Comfort.Common;
 using EFT.Hideout;
-using Newtonsoft.Json;
 
 namespace HideoutCraftTabs;
 
 internal sealed class CraftTab
 {
-    public string Name { get; set; }
-    public string Color { get; set; }
-    [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+    public string Name { get; set; } = "";
+    public string? Color { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool LastSelected { get; set; }
-    public HashSet<string> Recipes { get; set; } = new();
+    public HashSet<string> Recipes { get; set; } = new(StringComparer.Ordinal);
+}
+
+internal enum CraftListView { All, Unassigned, Tab }
+
+internal sealed class CraftStationSelection
+{
+    internal CraftListView? View { get; set; }
+    internal CraftTab? Tab { get; set; }
+    internal string? RecipeId { get; set; }
 }
 
 internal sealed class CraftTabStore
 {
-    private static CraftTabStore _current;
-    private readonly string _path;
-    private readonly Dictionary<string, List<CraftTab>> _stations = new();
+    private static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = true };
+    private static CraftTabStore? current;
+    private readonly string? path;
+    private readonly string? profile;
+    private readonly Dictionary<string, List<CraftTab>?> stations = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CraftStationSelection> selections = new(StringComparer.Ordinal);
+    private IntPtr sessionId;
+    private bool canSave;
 
-    private CraftTabStore(string profileId)
+    private CraftTabStore(string? profile)
     {
-        if (string.IsNullOrEmpty(profileId) || profileId.Any(c => !char.IsLetterOrDigit(c) && c != '-'))
-        {
+        this.profile = profile;
+        if (string.IsNullOrEmpty(profile) || profile.Any(c => !char.IsLetterOrDigit(c) && c != '-'))
             return;
-        }
 
-        _path = Path.Combine(BepInEx.Paths.ConfigPath, "HideoutCraftTabs", profileId + ".json");
-        if (!File.Exists(_path))
-        {
-            return;
-        }
-
+        path = Path.Combine(BepInEx.Paths.ConfigPath, "HideoutCraftTabs", profile + ".json");
         try
         {
-            var stored = JsonConvert.DeserializeObject<Dictionary<string, List<CraftTab>>>(File.ReadAllText(_path));
-            if (stored != null)
+            if (File.Exists(path) && JsonSerializer.Deserialize<Dictionary<string, List<CraftTab>?>>(
+                File.ReadAllText(path)) is { } stored)
             {
-                foreach (var entry in stored)
+                foreach (var (station, tabs) in stored)
                 {
-                    if (entry.Value == null)
+                    if (tabs == null)
+                        stations[station] = [];
+                    else
                     {
-                        // An explicit empty station remains empty after the last tab is deleted.
-                        _stations.Add(entry.Key, new List<CraftTab>());
-                        continue;
-                    }
-
-                    var tabs = entry.Value
-                        .Where(tab => tab?.Recipes != null && !string.IsNullOrWhiteSpace(tab.Name))
-                        .ToList();
-                    // Old versions also wrote empty arrays for stations with the virtual Favorites tab.
-                    if (tabs.Count > 0)
-                    {
-                        _stations.Add(entry.Key, tabs);
+                        tabs.RemoveAll(tab => tab?.Recipes == null || string.IsNullOrWhiteSpace(tab.Name));
+                        // Empty arrays in older files were placeholders for the built-in Favorites tab.
+                        if (tabs.Count > 0)
+                            stations[station] = tabs;
                     }
                 }
             }
+            canSave = true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
-            Plugin.Log.LogWarning($"Failed to read crafting tabs: {ex.Message}");
-            _path = null;
+            Plugin.Report(new InvalidOperationException($"Could not read crafting tabs from {path}.", error));
         }
     }
-
-    private string ProfileId { get; set; }
 
     internal static CraftTabStore ForCurrentProfile()
     {
-        string profileId = Singleton<HideoutRepresentation>.Instantiated
-            ? Singleton<HideoutRepresentation>.Instance._session?.Profile?.Id
-            : null;
-        if (_current == null || _current.ProfileId != profileId)
+        var session = Singleton<HideoutRepresentation>.Instance?._session;
+        string? profile = session?.Profile?.Id;
+        if (current == null || current.profile != profile)
+            current = new CraftTabStore(profile);
+        var id = session?.Pointer ?? IntPtr.Zero;
+        if (current.sessionId != id)
         {
-            _current = new CraftTabStore(profileId) { ProfileId = profileId };
+            current.selections.Clear();
+            current.sessionId = id;
         }
-
-        return _current;
+        return current;
     }
 
-    internal List<CraftTab> ForStation(string station, string starterName)
+    internal CraftStationSelection SelectionFor(string station)
     {
-        if (!_stations.TryGetValue(station, out var tabs))
+        if (!selections.TryGetValue(station, out var selection))
+            selections.Add(station, selection = new CraftStationSelection());
+        return selection;
+    }
+
+    internal List<CraftTab> ForStation(string station)
+    {
+        if (!stations.TryGetValue(station, out var tabs) || tabs == null)
         {
-            tabs = new List<CraftTab> { new() { Name = starterName } };
-            _stations.Add(station, tabs);
+            stations[station] = tabs = [new CraftTab { Name = ModLocale.Get("new_tab") }];
             Save();
         }
-
         return tabs;
     }
 
     internal void Save()
     {
-        if (_path == null)
-        {
+        if (!canSave || path == null)
             return;
-        }
 
-        var temporary = _path + ".tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path));
-            var stored = _stations.ToDictionary(entry => entry.Key,
-                entry => entry.Value.Count > 0 ? entry.Value : null);
-            File.WriteAllText(temporary, JsonConvert.SerializeObject(stored, Formatting.Indented));
-            if (File.Exists(_path))
-            {
-                File.Replace(temporary, _path, null);
-            }
-            else
-            {
-                File.Move(temporary, _path);
-            }
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var persisted = stations.ToDictionary(pair => pair.Key, pair => pair.Value is { Count: > 0 } ? pair.Value : null);
+            string temporary = path + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(persisted, SerializerOptions));
+            File.Move(temporary, path, overwrite: true);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
-            Plugin.Log.LogWarning($"Failed to save crafting tabs: {ex.Message}");
+            Plugin.Report(new InvalidOperationException($"Could not save crafting tabs to {path}.", error));
         }
     }
 }

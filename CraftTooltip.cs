@@ -1,412 +1,499 @@
-#nullable disable
-using System;
-using System.Collections.Generic;
-using System.Linq;
+using BepInEx.Configuration;
 using Comfort.Common;
 using EFT;
 using EFT.Hideout;
 using EFT.InventoryLogic;
-using EFT.UI.DragAndDrop;
 using UnityEngine;
-using UnityEngine.EventSystems;
 using UnityEngine.UI;
+using Object = UnityEngine.Object;
+using NativeProducers = Il2CppSystem.Collections.Generic.List<EFT.Hideout.ItemsProducerBase>;
 
 namespace HideoutCraftTabs;
 
-internal static class CraftTooltip
+internal sealed class CraftTooltip : IDisposable
 {
-    private static Component _owner;
-    private static ProductionScheme _scheme;
-    private static ProducingItemController _active;
-    private static ItemsProducerBase _producer;
-    private static float _entered;
-    private static float _nextRefresh;
-    private static readonly Dictionary<MongoID, ItemIcon> CachedIcons = new();
+    private enum TooltipKind { Recipe, Producing, Ready }
 
-    private static RectTransform _canvas;
-    private static RectTransform _panel;
-    private static Text _heading;
-    private static Image _background;
-    private static readonly List<(Image Image, MongoID Template, ItemIcon Icon, bool Requested)> Icons = new();
-    private static ProductionScheme _builtScheme;
-    private static bool _builtActive;
-    private static int _builtIconSize;
-    private static int _builtFontSize;
+    private readonly record struct ReadyStamp(IntPtr Storage, int Count, int FirstCompletion);
 
-    internal static void Recipe(CraftRecipeHover owner, ProductionScheme scheme) => Enter(owner, scheme, null, null);
+    private readonly RecipeIcons artwork;
+    private readonly ConfigEntry<bool> recipeEnabled;
+    private readonly ConfigEntry<bool> stationEnabled;
+    private readonly ConfigEntry<float> delay;
+    private readonly ConfigEntry<float> opacity;
+    private readonly ConfigEntry<int> iconSize;
+    private readonly ConfigEntry<int> fontSize;
+    private readonly List<(Image Image, RecipeArtwork Artwork)> icons = [];
+    private Font? font;
+    private Component? owner;
+    private AreaWorldPanel? station;
+    private NativeProducers? producers;
+    private IntPtr areaId;
+    private ProductionScheme? scheme;
+    private ItemsProducerBase? producer;
+    private ProducingItemController? active;
+    private ReadyStamp? readyStamp;
+    private (ProductionScheme? Recipe, int Quantity) readyResult;
+    private int readyCount;
+    private float showAt;
+    private float refreshAt;
+    private RectTransform? canvas;
+    private RectTransform? panel;
+    private Text? heading;
+    private Text? readyCountLabel;
+    private int displayedReadyCount;
+    private IntPtr builtScheme;
+    private TooltipKind builtKind;
+    private string? builtLanguage;
+    private int builtIconSize;
+    private int builtFontSize;
+    private float builtOpacity;
+    private float iconPollAt;
+    private bool hasNewIcons;
+    private bool visible;
+    private Vector2 lastMouse;
+    private Vector2Int lastScreen;
 
-    internal static void Station(AreaWorldPanel owner)
+    internal CraftTooltip(RecipeIcons artwork, ConfigFile config)
     {
-        if (CraftPopup.IsOpen || !CraftSettings.StationTooltip.Value || owner.Data == null ||
-            !Singleton<HideoutRepresentation>.Instantiated)
-        {
-            return;
-        }
+        this.artwork = artwork;
+        recipeEnabled = config.Bind("Tooltips", "RecipeTooltip", true, Describe("recipe_tooltip"));
+        stationEnabled = config.Bind("Tooltips", "StationTooltip", true, Describe("station_tooltip"));
+        delay = config.Bind("Tooltips", "Delay", .18f, Describe("tooltip_delay", new AcceptableValueRange<float>(0, .75f)));
+        opacity = config.Bind("Tooltips", "Opacity", .96f, Describe("tooltip_opacity", new AcceptableValueRange<float>(.5f, 1)));
+        iconSize = config.Bind("Tooltips", "IconSize", 54, Describe("tooltip_icon", new AcceptableValueRange<int>(36, 80)));
+        fontSize = config.Bind("Tooltips", "FontSize", 20, Describe("tooltip_font", new AcceptableValueRange<int>(14, 30)));
+    }
 
-        var producers = Singleton<HideoutRepresentation>.Instance.ProductionController?.GetAreaProducers(owner.Data);
-        ItemsProducerBase nearestProducer = null;
-        ProducingItemController nearest = null;
+    private static ConfigDescription Describe(string key, AcceptableValueBase? range = null)
+    {
+        var localized = ModLocale.Describe("settings_group_tooltips", "setting_" + key, "setting_" + key + "_help");
+        return new ConfigDescription(localized.Description, range, localized.Tags);
+    }
+
+    internal void Recipe(Component target, ProductionScheme recipe)
+    {
+        if (recipeEnabled.Value && !Input.GetMouseButton(0))
+        {
+            Enter(target);
+            scheme = recipe;
+        }
+    }
+
+    internal void Station(AreaWorldPanel target)
+    {
+        if (!stationEnabled.Value || Input.GetMouseButton(0))
+            return;
+
+        Enter(target);
+        station = target;
+    }
+
+    private void RefreshStation()
+    {
+        scheme = null;
+        producer = null;
+        active = null;
+        readyCount = 0;
+        var area = station!.Data;
+        if (area == null || !Singleton<HideoutRepresentation>.Instantiated)
+            return;
+        if (areaId != area.Pointer || producers == null)
+        {
+            areaId = area.Pointer;
+            readyStamp = null;
+            readyResult = default;
+            producers = Singleton<HideoutRepresentation>.Instance.ProductionController?.GetAreaProducers(area);
+            if (producers != null)
+                artwork.BeginStation();
+        }
         if (producers == null)
-        {
             return;
-        }
 
-        foreach (var producer in producers)
+        float shortest = float.PositiveInfinity;
+        bool hasCompletedItems = false;
+        int count = producers.Count;
+        for (int index = 0; index < count; index++)
         {
-            var craft = producer?.ClosestToEndProducingItem;
-            if (craft != null && (nearest == null || craft.EstimatedTimeLeft < nearest.EstimatedTimeLeft))
+            var candidate = producers[index];
+            if (candidate == null)
+                continue;
+            var storage = candidate.CompleteItemsStorage;
+            int completed = storage?.CompleteItemsCount ?? 0;
+            if (completed > 0)
             {
-                nearestProducer = producer;
-                nearest = craft;
+                hasCompletedItems = true;
+                var stamp = new ReadyStamp(storage!.Pointer, completed, storage.EarliestCompleteTime);
+                if (readyStamp != stamp)
+                {
+                    readyResult = ReadReadyResult(candidate, storage);
+                    readyStamp = stamp;
+                }
+                if (readyResult.Recipe != null)
+                {
+                    scheme = readyResult.Recipe;
+                    readyCount = readyResult.Quantity;
+                    return;
+                }
             }
+
+            var craft = candidate.ClosestToEndProducingItem;
+            if (craft == null)
+                continue;
+            float remaining = craft.EstimatedTimeLeft;
+            string craftId = craft.SchemeId;
+            if (remaining >= shortest || candidate.ProducingItems?.ContainsKey(craftId) != true ||
+                candidate.Schemes?.TryGetValue(craftId, out var rawScheme) != true ||
+                rawScheme?.TryCast<ProductionScheme>() is not { } eligible)
+                continue;
+            shortest = remaining;
+            active = craft;
+            producer = candidate;
+            scheme = eligible;
         }
 
-        if (nearest != null && nearestProducer.Schemes?.TryGetValue(nearest.SchemeId, out var scheme) == true &&
-            scheme is ProductionScheme recipe)
+        if (!hasCompletedItems)
         {
-            Enter(owner, recipe, nearest, nearestProducer);
+            readyStamp = null;
+            readyResult = default;
         }
     }
 
-    private static void Enter(Component owner, ProductionScheme scheme, ProducingItemController active, ItemsProducerBase producer)
+    private static (ProductionScheme? Recipe, int Quantity) ReadReadyResult(ItemsProducerBase producer, IProductionStorage storage)
+    {
+        var completed = storage.FindCompleteItems();
+        if (string.IsNullOrEmpty(completed.Item1) || completed.Item2 == null ||
+            producer.Schemes?.TryGetValue(completed.Item1, out var rawScheme) != true ||
+            rawScheme?.TryCast<ProductionScheme>() is not { } recipe)
+            return default;
+
+        int count = 0;
+        var product = recipe.endProduct;
+        var items = completed.Item2;
+        int itemCount = items.Count;
+        for (int index = 0; index < itemCount; index++)
+        {
+            var item = items[index];
+            if (item != null && item.TemplateId == product)
+                count += item.StackObjectsCount;
+        }
+        return count > 0 ? (recipe, count) : default;
+    }
+
+    private void Enter(Component target)
     {
         Hide();
-        _owner = owner;
-        _scheme = scheme;
-        _active = active;
-        _producer = producer;
-        _entered = Time.unscaledTime;
+        owner = target;
+        showAt = Time.unscaledTime + delay.Value;
     }
 
-    internal static void Leave(Component owner)
+    internal void Leave(Component target)
     {
-        if (_owner == owner)
-        {
+        if (owner == target)
             Hide();
-        }
     }
 
-    internal static void Hide()
+    internal void Hide()
     {
-        _owner = null;
-        _scheme = null;
-        _active = null;
-        _producer = null;
-        if (_panel != null)
-        {
-            _panel.gameObject.SetActive(false);
-        }
+        owner = null;
+        station = null;
+        producers = null;
+        areaId = IntPtr.Zero;
+        scheme = null;
+        producer = null;
+        active = null;
+        readyStamp = null;
+        readyResult = default;
+        readyCount = 0;
+        refreshAt = 0;
+        HidePanel();
     }
 
-    internal static void Reset()
+    private void HidePanel()
     {
-        Hide();
-        Icons.Clear();
-        CachedIcons.Clear();
-        if (_canvas != null)
-        {
-            UnityEngine.Object.Destroy(_canvas.gameObject);
-        }
-        _canvas = null;
-        _panel = null;
-        _builtScheme = null;
+        if (visible && panel != null)
+            panel.gameObject.SetActive(false);
+        visible = false;
     }
 
-    internal static void Tick()
+    internal void Tick()
     {
-        if (ReferenceEquals(_owner, null))
-        {
+        if (ReferenceEquals(owner, null))
             return;
-        }
-
-
-        bool enabled = _active == null ? CraftSettings.RecipeTooltip.Value : CraftSettings.StationTooltip.Value;
-        if (_owner == null || !_owner.gameObject.activeInHierarchy || CraftPopup.IsOpen || !enabled ||
-            Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1) ||
-            Input.GetKeyDown(KeyCode.Escape) ||
-            (_active != null && _producer.ProducingItems?.ContainsKey(_active.SchemeId) != true))
+        bool isStation = !ReferenceEquals(station, null);
+        if (owner == null || !owner.gameObject.activeInHierarchy || Input.GetMouseButtonDown(0) ||
+            Input.GetMouseButtonDown(1) || Input.GetKeyDown(KeyCode.Escape) ||
+            !(isStation ? stationEnabled.Value : recipeEnabled.Value))
         {
             Hide();
             return;
         }
 
         float now = Time.unscaledTime;
-        if (now - _entered < CraftSettings.TooltipDelay.Value)
+        if (now < showAt)
+            return;
+
+        bool refreshed = isStation && now >= refreshAt;
+        if (refreshed)
         {
+            RefreshStation();
+            refreshAt = now + (scheme == null ? .45f : .20f);
+        }
+        if (scheme == null)
+        {
+            HidePanel();
             return;
         }
 
-        if (_panel == null || !_panel.gameObject.activeSelf)
+        var kind = readyCount > 0 ? TooltipKind.Ready : isStation ? TooltipKind.Producing : TooltipKind.Recipe;
+        bool rebuild = panel == null || builtScheme != scheme.Pointer || builtKind != kind ||
+            builtLanguage != ModLocale.Language ||
+            builtIconSize != iconSize.Value || builtFontSize != fontSize.Value || builtOpacity != opacity.Value;
+        if (rebuild)
+            Build(scheme, kind);
+        if (!visible || rebuild || refreshed)
         {
-            try
+            if (kind == TooltipKind.Producing)
             {
-                if (_panel != null && _builtScheme == _scheme && _builtActive == (_active != null) &&
-                    _builtIconSize == CraftSettings.TooltipIconSize.Value &&
-                    _builtFontSize == CraftSettings.TooltipFontSize.Value)
-                {
-                    _panel.gameObject.SetActive(true);
-                    _nextRefresh = 0;
-                }
-                else
-                {
-                    Build();
-                }
+                string currentHeading = ActiveHeading(producer!.IsWorking, (float)active!.Progress, active.EstimatedTimeLeft);
+                if (heading!.text != currentHeading)
+                    heading.text = currentHeading;
             }
-            catch (Exception error)
+            else if (kind == TooltipKind.Ready && displayedReadyCount != readyCount)
             {
-                Plugin.Log.LogWarning($"Craft tooltip for {_scheme?._id}: {error.Message}");
-                Reset();
-                return;
+                displayedReadyCount = readyCount;
+                readyCountLabel!.text = $"×{readyCount}";
             }
         }
 
-        if (now >= _nextRefresh)
+        UpdateIcons(now);
+        var mouse = (Vector2)Input.mousePosition;
+        var screen = new Vector2Int(Screen.width, Screen.height);
+        if (rebuild || !visible || mouse != lastMouse || screen != lastScreen)
         {
-            if (_active == null)
-            {
-                string time = Duration(_scheme.productionTime);
-                _heading.text = $"{CraftSettings.Text("recipe_duration")}   |   {time}";
-            }
-            else
-            {
-                _heading.text = ActiveHeading(_producer.IsWorking, (float)_active.Progress, _active.EstimatedTimeLeft);
-            }
-
-            _background.color = CraftUi.PanelBackground(CraftSettings.TooltipOpacity.Value);
-            _nextRefresh = now + 0.15f;
+            CraftUi.PlaceOverlay(canvas!, panel!, mouse + new Vector2(16, -16), clamp: true);
+            lastMouse = mouse;
+            lastScreen = screen;
         }
-
-        UpdateIcons();
-        CraftUi.PlaceOnScreen(_canvas, _panel, (Vector2)Input.mousePosition + new Vector2(16f, -16f), true);
+        if (!visible)
+        {
+            panel!.gameObject.SetActive(true);
+            visible = true;
+        }
     }
 
-    private static void Build()
+    private void Build(ProductionScheme recipe, TooltipKind kind)
     {
-        _canvas ??= CraftUi.ScreenCanvas("Hideout Craft Tooltip", 10);
-        
+        canvas ??= CraftUi.Overlay("Hideout Craft Tooltip", 20, false);
+        HidePanel();
+        if (panel != null)
+            Object.Destroy(panel.gameObject);
+        icons.Clear();
+        iconPollAt = 0;
+        hasNewIcons = false;
+        readyCountLabel = null;
+        displayedReadyCount = 0;
+        builtScheme = recipe.Pointer;
+        builtKind = kind;
+        builtLanguage = ModLocale.Language;
+        builtIconSize = iconSize.Value;
+        builtFontSize = fontSize.Value;
+        builtOpacity = opacity.Value;
 
-        if (_panel != null)
+        panel = CraftUi.Rect(canvas, "Craft tooltip");
+        panel.anchorMin = panel.anchorMax = Vector2.one * .5f;
+        panel.pivot = Vector2.up;
+        CraftUi.Panel(panel, new Color(.012f, .016f, .021f, builtOpacity));
+
+        var ingredients = new List<ItemRequirement>();
+        if (kind != TooltipKind.Ready && recipe.requirements is { } required)
         {
-            _panel.gameObject.SetActive(false);
-            UnityEngine.Object.Destroy(_panel.gameObject);
+            foreach (var requirement in required)
+                if (requirement?.TryCast<ItemRequirement>() is { } item && !string.IsNullOrWhiteSpace(item.TemplateId))
+                    ingredients.Add(item);
         }
-        Icons.Clear();
 
-        _panel = CraftUi.Rect(_canvas, "Craft Tooltip");
-        _panel.anchorMin = _panel.anchorMax = new Vector2(0.5f, 0.5f);
-        _panel.pivot = new Vector2(0f, 1f);
-        _background = CraftUi.Panel(_panel, Color.black, rounded: true, border: CraftUi.TooltipFrame);
-
-        var ingredients = (_scheme.requirements ?? Array.Empty<Requirement>()).OfType<ItemRequirement>().ToArray();
-        const float padding = 6f;
-        const float sectionPad = 5f;
-        const float gap = 4f;
+        const float padding = 6;
+        const float sectionPad = 5;
+        const float gap = 4;
         const int columns = 4;
-        int iconSize = CraftSettings.TooltipIconSize.Value;
-        int fontSize = CraftSettings.TooltipFontSize.Value;
-        _builtScheme = _scheme;
-        _builtActive = _active != null;
-        _builtIconSize = iconSize;
-        _builtFontSize = fontSize;
-        float headerHeight = fontSize + 10f;
-        int rows = (ingredients.Length + columns - 1) / columns;
-        float ingredientWidth = ingredients.Length == 0 ? 0 : Math.Min(ingredients.Length, columns) * (iconSize + gap) - gap + sectionPad * 2f;
-        float ingredientHeight = rows == 0 ? 0 : rows * (iconSize + gap) - gap + sectionPad * 2f;
-        float outputWidth = Math.Max(iconSize + 26f, fontSize * 10.5f);
-        float arrowWidth = ingredients.Length > 0 ? 28f : 0f;
-        float panelWidth = Math.Max(padding * 2f + ingredientWidth + arrowWidth + outputWidth, fontSize * 14f);
-        var sectionColor = new Color(0.021f, 0.027f, 0.034f, CraftSettings.TooltipOpacity.Value);
-        var header = Box("Header", padding, padding, panelWidth - padding * 2f, headerHeight);
-        CraftUi.Panel(header, sectionColor, rounded: true, border: CraftUi.TooltipFrame);
-        _heading = Label("Title", "", fontSize, padding + 7f, padding, panelWidth - padding * 2f - 14f,
+        int icon = builtIconSize;
+        int textSize = builtFontSize;
+        float headerHeight = textSize + 10;
+        int rows = (ingredients.Count + columns - 1) / columns;
+        float ingredientWidth = rows == 0 ? 0 : Math.Min(ingredients.Count, columns) * (icon + gap) - gap + sectionPad * 2;
+        float ingredientHeight = rows == 0 ? 0 : rows * (icon + gap) - gap + sectionPad * 2;
+        float outputWidth = Math.Max(icon + 26, textSize * 10.5f);
+        float arrowWidth = rows > 0 ? 28 : 0;
+        float panelWidth = Math.Max(padding * 2 + ingredientWidth + arrowWidth + outputWidth, textSize * 14);
+        var sectionColor = new Color(.021f, .027f, .034f, builtOpacity);
+        var header = Box("Header", padding, padding, panelWidth - padding * 2, headerHeight);
+        CraftUi.Panel(header, sectionColor);
+        heading = Label("Title", "", textSize, padding + 7, padding, panelWidth - padding * 2 - 14,
             headerHeight, TextAnchor.MiddleLeft);
 
-        if (_active != null)
+        float headingWidth;
+        if (kind == TooltipKind.Producing)
         {
-            // Reserve enough room for either state without resizing the popup as the timer changes.
-            float seconds = Math.Max(_scheme.productionTime, _active.EstimatedTimeLeft);
-            _heading.text = ActiveHeading(true, 1f, seconds);
-            float workingWidth = _heading.preferredWidth;
-            _heading.text = ActiveHeading(false, 1f, seconds);
-            float maxHeadingWidth = Math.Max(workingWidth, _heading.preferredWidth);
-            panelWidth = Math.Max(panelWidth, Mathf.Ceil(maxHeadingWidth) + padding * 2f + 14f);
-            header.sizeDelta = new Vector2(panelWidth - padding * 2f, headerHeight);
-            _heading.rectTransform.sizeDelta = new Vector2(panelWidth - padding * 2f - 14f, headerHeight);
+            float seconds = Math.Max(recipe.productionTime, active!.EstimatedTimeLeft);
+            heading.text = ActiveHeading(true, 1, seconds);
+            float workingWidth = heading.preferredWidth;
+            heading.text = ActiveHeading(false, 1, seconds);
+            headingWidth = Math.Max(workingWidth, heading.preferredWidth);
         }
+        else
+        {
+            heading.text = kind == TooltipKind.Ready ? ModLocale.Get("recipe_ready")
+                : $"{ModLocale.Get("recipe_duration")}   |   {Duration(recipe.productionTime)}";
+            headingWidth = heading.preferredWidth;
+        }
+        panelWidth = Math.Max(panelWidth, Mathf.Ceil(headingWidth) + padding * 2 + 14);
+        header.sizeDelta = new Vector2(panelWidth - padding * 2, headerHeight);
+        heading.rectTransform.sizeDelta = new Vector2(panelWidth - padding * 2 - 14, headerHeight);
 
-        outputWidth = panelWidth - padding * 2f - ingredientWidth - arrowWidth;
+        outputWidth = panelWidth - padding * 2 - ingredientWidth - arrowWidth;
         float bodyTop = padding + headerHeight + gap;
         float resultX = padding + ingredientWidth + arrowWidth;
-
-        var resultBox = Box("Result panel", resultX, bodyTop, outputWidth, 0f);
-        CraftUi.Panel(resultBox, sectionColor, rounded: true, border: CraftUi.TooltipFrame);
-        var name = Label("Result name", _scheme.endProduct.LocalizedName(), fontSize,
-            resultX + sectionPad, bodyTop + sectionPad + iconSize + gap,
-            outputWidth - sectionPad * 2f, 0f, TextAnchor.UpperCenter);
+        var resultBox = Box("Result panel", resultX, bodyTop, outputWidth, 0);
+        CraftUi.Panel(resultBox, sectionColor);
+        var name = Label("Result name", recipe.endProduct.LocalizedName(), textSize, resultX + sectionPad,
+            bodyTop + sectionPad + icon + gap, outputWidth - sectionPad * 2, 0, TextAnchor.UpperCenter);
         name.horizontalOverflow = HorizontalWrapMode.Wrap;
-        name.verticalOverflow = VerticalWrapMode.Overflow;
-        float nameHeight = Mathf.Max(fontSize * 2.3f, name.preferredHeight + 3f);
-        float resultHeight = iconSize + nameHeight + gap + sectionPad * 2f;
+        float nameHeight = Mathf.Max(textSize * 2.3f, name.preferredHeight + 3);
+        float resultHeight = icon + nameHeight + gap + sectionPad * 2;
         float bodyHeight = Mathf.Max(ingredientHeight, resultHeight);
-        _panel.sizeDelta = new Vector2(panelWidth, bodyTop + bodyHeight + padding);
+        panel.sizeDelta = new Vector2(panelWidth, bodyTop + bodyHeight + padding);
         resultBox.sizeDelta = new Vector2(outputWidth, bodyHeight);
-        float resultY = bodyTop + (bodyHeight - resultHeight) / 2f + sectionPad;
-        name.rectTransform.anchoredPosition = new Vector2(resultX + sectionPad, -(resultY + iconSize + gap));
-        name.rectTransform.sizeDelta = new Vector2(outputWidth - sectionPad * 2f, nameHeight);
+        float resultY = bodyTop + (bodyHeight - resultHeight) / 2 + sectionPad;
+        name.rectTransform.anchoredPosition = new Vector2(resultX + sectionPad, -(resultY + icon + gap));
+        name.rectTransform.sizeDelta = new Vector2(outputWidth - sectionPad * 2, nameHeight);
 
-        if (ingredients.Length > 0)
+        if (rows > 0)
         {
-            CraftUi.Panel(Box("Ingredient panel", padding, bodyTop, ingredientWidth, bodyHeight), sectionColor, rounded: true, border: CraftUi.TooltipFrame);
-            Label("Arrow", "→", fontSize + 2, padding + ingredientWidth, bodyTop, arrowWidth, bodyHeight, TextAnchor.MiddleCenter);
+            CraftUi.Panel(Box("Ingredient panel", padding, bodyTop, ingredientWidth, bodyHeight), sectionColor);
+            Label("Arrow", "→", textSize + 2, padding + ingredientWidth, bodyTop, arrowWidth, bodyHeight, TextAnchor.MiddleCenter);
         }
 
-        for (int i = 0; i < ingredients.Length; i++)
+        for (int index = 0; index < ingredients.Count; index++)
         {
-            var requirement = ingredients[i];
-            float x = padding + sectionPad + i % columns * (iconSize + gap);
-            float y = bodyTop + (bodyHeight - ingredientHeight) / 2f + sectionPad + i / columns * (iconSize + gap);
-            ItemIconAt(new MongoID(requirement.TemplateId), x, y, iconSize);
-            if (requirement.IntCount > 1)
-            {
-                var count = Label("Count", requirement.IntCount.ToString(), Math.Max(fontSize - 4, 12),
-                    x + 2f, y, iconSize - 4f, iconSize - 2f, TextAnchor.LowerRight);
-                count.gameObject.AddComponent<Outline>().effectDistance = new Vector2(1f, -1f);
-            }
+            var ingredient = ingredients[index];
+            float x = padding + sectionPad + index % columns * (icon + gap);
+            float y = bodyTop + (bodyHeight - ingredientHeight) / 2 + sectionPad + index / columns * (icon + gap);
+            ItemIconAt(new MongoID(ingredient.TemplateId), x, y, icon);
+            if (ingredient.IntCount > 1)
+                CountAt(ingredient.IntCount.ToString(), Math.Max(textSize - 4, 12), x, y, icon);
         }
 
-        float resultIconX = resultX + (outputWidth - iconSize) / 2f;
-        ItemIconAt(_scheme.endProduct, resultIconX, resultY, iconSize);
-        if (_scheme.count > 1 &&
-            Singleton<ItemFactory>.Instance.ItemTemplates.TryGetValue(_scheme.endProduct, out var output) &&
-            output is not AmmoBoxTemplate)
-        {
-            var count = Label("Result count", $"×{_scheme.count}", Math.Max(fontSize - 3, 13),
-                resultIconX + 2f, resultY, iconSize - 4f, iconSize - 2f, TextAnchor.LowerRight);
-            count.gameObject.AddComponent<Outline>().effectDistance = new Vector2(1f, -1f);
-        }
-        _nextRefresh = 0;
+        float resultIconX = resultX + (outputWidth - icon) / 2;
+        ItemIconAt(recipe.endProduct, resultIconX, resultY, icon);
+        if (kind == TooltipKind.Ready)
+            readyCountLabel = CountAt("", Math.Max(textSize - 3, 13), resultIconX, resultY, icon);
+        else if (recipe.count > 1 && Singleton<ItemFactory>.Instance is { } factory &&
+            factory.ItemTemplates.TryGetValue(recipe.endProduct, out var template) && template != null &&
+            template.TryCast<AmmoBoxTemplate>() == null)
+            CountAt($"×{recipe.count}", Math.Max(textSize - 3, 13), resultIconX, resultY, icon);
     }
 
-    private static string ActiveHeading(bool working, float progress, float seconds)
+    private RectTransform Box(string name, float x, float y, float width, float height) =>
+        CraftUi.Place(panel!, name, x, y, width, height);
+
+    private Text Label(string name, string value, int size, float x, float y, float width, float height, TextAnchor alignment)
     {
-        string title = CraftSettings.Text(working ? "recipe_duration" : "paused");
-        return $"{title}   |   {Mathf.Clamp01(progress):P0}   |   {Duration(seconds)}";
+        font ??= Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+        var text = Box(name, x, y, width, height).gameObject.AddComponent<Text>();
+        text.font = font;
+        text.fontSize = size;
+        text.alignment = alignment;
+        text.color = new Color32(218, 225, 227, 255);
+        text.verticalOverflow = VerticalWrapMode.Overflow;
+        text.raycastTarget = false;
+        text.text = value;
+        return text;
     }
 
-    private static RectTransform Box(string name, float x, float y, float width, float height)
+    private Text CountAt(string count, int size, float x, float y, int icon)
     {
-        var rect = CraftUi.Rect(_panel, name);
-        rect.anchorMin = rect.anchorMax = Vector2.up;
-        rect.pivot = Vector2.up;
-        rect.anchoredPosition = new Vector2(x, -y);
-        rect.sizeDelta = new Vector2(width, height);
-        return rect;
+        var label = Label("Count", count, size, x + 2, y, icon - 4, icon - 2, TextAnchor.LowerRight);
+        label.gameObject.AddComponent<Outline>().effectDistance = new Vector2(1, -1);
+        return label;
     }
 
-    private static Text Label(string name, string value, int size, float x, float y, float width, float height, TextAnchor alignment) =>
-        CraftUi.Text(Box(name, x, y, width, height), value, size, alignment);
-
-    private static void ItemIconAt(MongoID template, float x, float y, int size)
+    private void ItemIconAt(MongoID template, float x, float y, int size)
     {
         var frame = Box("Icon", x, y, size, size);
-        CraftUi.Panel(frame, new Color(0.009f, 0.013f, 0.017f), rounded: true, border: CraftUi.TooltipFrame);
+        CraftUi.Panel(frame, new Color(.009f, .013f, .017f));
         var rect = CraftUi.Rect(frame, "Item");
-        CraftUi.Fill(rect, 2f);
-        var image = CraftUi.Image(rect, Color.clear, false);
+        CraftUi.Stretch(rect, Vector2.one * 2, -Vector2.one * 2);
+        var image = CraftUi.Image(rect, Color.white);
         image.preserveAspect = true;
-        bool cached = CachedIcons.TryGetValue(template, out var icon);
-        Icons.Add((image, template, icon, cached));
+        var item = artwork.ForProduct(template);
+        if (item.Sprite is { } sprite && sprite != null)
+        {
+            image.sprite = sprite;
+            return;
+        }
+        image.enabled = false;
+        if (!item.IsReady)
+        {
+            icons.Add((image, item));
+            hasNewIcons |= !item.Requested;
+        }
     }
 
-    private static void UpdateIcons()
+    private void UpdateIcons(float now)
     {
-        bool requested = false;
-        for (int i = 0; i < Icons.Count; i++)
+        bool poll = now >= iconPollAt;
+        if (icons.Count == 0 || (!poll && !hasNewIcons))
+            return;
+        if (poll)
+            iconPollAt = now + .05f;
+
+        bool attempted = false;
+        hasNewIcons = false;
+        for (int index = icons.Count - 1; index >= 0; index--)
         {
-            var value = Icons[i];
-            if (!value.Requested && !requested)
+            var (image, item) = icons[index];
+            if (!item.Requested && !attempted)
             {
-                requested = true;
-                value.Icon = GetIcon(value.Template);
-                value.Requested = true;
-                Icons[i] = value;
+                attempted = true;
+                artwork.TryRequest(item);
             }
-            var sprite = value.Icon?.Sprite;
-            if (value.Image.sprite != sprite)
+            if (!item.Requested)
             {
-                value.Image.sprite = sprite;
-                value.Image.color = sprite == null ? Color.clear : Color.white;
+                hasNewIcons = true;
+                continue;
             }
+            if (!poll)
+                continue;
+            var sprite = item.Sprite;
+            if (sprite == null && !item.IsReady)
+                continue;
+            if (sprite != null)
+            {
+                image.sprite = sprite;
+                image.enabled = true;
+            }
+            icons.RemoveAt(index);
         }
     }
 
-    internal static ItemIcon GetIcon(MongoID template, Item sample = null)
+    private static string ActiveHeading(bool working, float progress, float seconds) =>
+        $"{ModLocale.Get(working ? "recipe_duration" : "paused")}   |   {Mathf.Clamp01(progress):P0}   |   {Duration(seconds)}";
+
+    private static string Duration(float seconds)
     {
-        if (CachedIcons.TryGetValue(template, out var icon))
-        {
-            return icon;
-        }
-
-        var factory = Singleton<ItemFactory>.Instance;
-        if (!factory.ItemTemplates.ContainsKey(template))
-            return null;
-
-        try
-        {
-            var item = sample ?? factory.CreateItem(MongoID.Generate(), template, null);
-            icon = ItemViewFactory.LoadItemIcon(item);
-        }
-        catch (Exception error)
-        {
-            Plugin.Log.LogWarning($"Cannot load the crafting icon for {template}: {error.Message}");
-            return null;
-        }
-        if (icon != null)
-        {
-            CachedIcons.Add(template, icon);
-        }
-        return icon;
-    }
-
-    internal static string Duration(float seconds)
-    {
-        var time = TimeSpan.FromSeconds(Math.Max(0f, seconds));
+        var time = TimeSpan.FromSeconds(Math.Max(0, seconds));
         return $"{(int)time.TotalHours:00}:{time.Minutes:00}:{time.Seconds:00}";
     }
-}
 
-internal sealed class CraftRecipeHover : MonoBehaviour, IPointerEnterHandler, IPointerExitHandler,
-    IBeginDragHandler, IDragHandler, IEndDragHandler
-{
-    internal CraftGrid Grid;
-    internal ProductionScheme Scheme;
-    internal Image ResultImage;
-
-    public void OnPointerEnter(PointerEventData eventData)
+    public void Dispose()
     {
-        if (!eventData.dragging && CraftSettings.RecipeTooltip.Value)
-        {
-            CraftTooltip.Recipe(this, Scheme);
-        }
+        Hide();
+        icons.Clear();
+        if (canvas != null)
+            Object.Destroy(canvas.gameObject);
+        canvas = panel = null;
+        heading = readyCountLabel = null;
+        builtScheme = IntPtr.Zero;
     }
-
-    public void OnPointerExit(PointerEventData eventData) => CraftTooltip.Leave(this);
-    private void OnDisable()
-    {
-        CraftTooltip.Leave(this);
-        CraftDrag.End(this);
-    }
-
-    public void OnBeginDrag(PointerEventData eventData)
-    {
-        CraftTooltip.Leave(this);
-        if (eventData.button == PointerEventData.InputButton.Left && Scheme != null)
-        {
-            var sprite = ResultImage != null ? ResultImage.sprite : null;
-            CraftDrag.Begin(this, sprite ?? CraftTooltip.GetIcon(Scheme.endProduct)?.Sprite, eventData.position);
-        }
-    }
-
-    public void OnDrag(PointerEventData eventData) => CraftDrag.Move(this, eventData.position);
-    public void OnEndDrag(PointerEventData eventData) => CraftDrag.End(this);
 }

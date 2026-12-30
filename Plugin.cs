@@ -1,150 +1,278 @@
-using System;
-using System.Collections.Generic;
-using System.Threading.Tasks;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
+using BepInEx.Unity.IL2CPP;
 using EFT.Hideout;
 using EFT.UI;
 using HarmonyLib;
-using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
+using NativeTask = Il2CppSystem.Threading.Tasks.Task;
+using ShowTask = Il2CppSystem.Threading.Tasks.Task<bool>;
 
-namespace HideoutCraftTabs
+namespace HideoutCraftTabs;
+
+[BepInPlugin(Id, "Hideout Craft Tabs", Version)]
+[BepInDependency(CraftPrices.PluginId, BepInDependency.DependencyFlags.SoftDependency)]
+public sealed class Plugin : BasePlugin
 {
-    [BepInPlugin(Id, "Hideout Craft Tabs", "0.4.19")]
-    [BepInDependency("com.fums.priceindex", BepInDependency.DependencyFlags.SoftDependency)]
-    public sealed class Plugin : BaseUnityPlugin
-    {
-        private const string Id = "com.moxxaart.hideoutcrafttabs";
-        internal static BepInEx.Logging.ManualLogSource Log { get; private set; } = null!;
-        private Harmony? patches;
-        private ConfigFile? priceSettings;
+    public const string Id = "com.moxxaart.hideoutcrafttabs";
+    public const string Version = "1.0.0";
 
-        private void Awake()
+    private static Plugin instance = null!;
+    private readonly Dictionary<IntPtr, CraftGrid> grids = [];
+    private readonly List<CraftGrid> activeGrids = [];
+    private readonly RecipeIcons icons = new();
+    private readonly CraftStationLayout stationLayout = new();
+    private readonly Func<CraftPurchaseOrigin, bool> restorePurchase;
+    private Harmony? patches;
+    private bool restoringStock;
+    private ConfigEntry<bool> enableGrid = null!;
+    private ConfigEntry<bool> openWithoutZoom = null!;
+    private ConfigEntry<int> rowCount = null!;
+    private ConfigEntry<int> batchSize = null!;
+    private ConfigEntry<bool> dynamicTabWidth = null!;
+    private ConfigEntry<int> fixedTabWidth = null!;
+    private ConfigEntry<bool> showResultPrice = null!;
+    private CraftPrices? prices;
+    private CraftTooltip tooltip = null!;
+    internal static bool DynamicTabWidth => instance.dynamicTabWidth.Value;
+    internal static int FixedTabWidth => instance.fixedTabWidth.Value;
+    internal static CraftTooltip Tooltip => instance.tooltip;
+    internal static CraftPrices? Prices => instance.prices;
+    internal static bool ShowResultPrice => instance.showResultPrice.Value;
+
+    public Plugin() => restorePurchase = RestorePurchase;
+
+    public override void Load()
+    {
+        instance = this;
+        ModLocale.Initialize(Report);
+        CraftSettings.Bind(Config);
+        enableGrid = Config.Bind("Interface", "EnableRecipeGrid", true,
+            ModLocale.Describe("settings_group_hideout", "setting_enable_grid", "setting_enable_grid_help"));
+        openWithoutZoom = Config.Bind("Interface", "OpenStationMenuWithoutZoom", false,
+            ModLocale.Describe("settings_group_hideout", "setting_no_zoom", "setting_no_zoom_help"));
+        rowCount = Config.Bind("CraftPanel", "RowCount", 4,
+            NumberSetting("setting_row_count", 2, 8));
+        batchSize = Config.Bind("CraftPanel", "BatchSize", 16,
+            NumberSetting("setting_batch_size", 1, 64));
+        dynamicTabWidth = Config.Bind("Appearance", "DynamicTabWidth", true,
+            ModLocale.Describe("settings_group_tabs", "setting_dynamic_width", "setting_dynamic_width_help"));
+        fixedTabWidth = Config.Bind("Appearance", "FixedTabWidth", 108,
+            NumberSetting("setting_fixed_width", 54, 180, "settings_group_tabs"));
+        showResultPrice = Config.Bind("Compatibility", "ShowResultPrice", true,
+            ModLocale.Describe("settings_group_compatibility", "setting_result_price", "setting_result_price_help"));
+        tooltip = new CraftTooltip(icons, Config);
+
+        var harmony = new Harmony(Id);
+        try
         {
-            Log = Logger;
-            CraftSettings.Bind(Config, Info.Location);
-            var harmony = new Harmony(Id);
+            harmony.PatchAll(typeof(Plugin).Assembly);
+            AddComponent<HideoutDriver>();
+            patches = harmony;
+            prices = CraftPrices.Connect();
+            Log.LogInfo("Ready for SPT 5.0 crafting stations.");
+        }
+        catch (Exception error)
+        {
+            harmony.UnpatchSelf();
+            Report(error);
+        }
+    }
+
+    public override bool Unload()
+    {
+        foreach (var panel in grids.Keys.ToArray())
+            CloseGrid(panel);
+        stationLayout.Dispose();
+        tooltip.Dispose();
+        CraftSettings.Dispose();
+        CraftPurchase.Clear();
+        prices?.Dispose();
+        prices = null;
+        icons.Clear();
+        patches?.UnpatchSelf();
+        patches = null;
+        return true;
+    }
+
+    private static ConfigDescription NumberSetting(string key, int minimum, int maximum, string group = "settings_group_grid")
+    {
+        var description = ModLocale.Describe(group, key, key + "_help");
+        return new ConfigDescription(description.Description, new AcceptableValueRange<int>(minimum, maximum),
+            description.Tags);
+    }
+
+    internal static void Report(Exception error) => instance.Log.LogError(error);
+    internal static void Warn(string message) => instance.Log.LogWarning(message);
+
+    internal static void Tick()
+    {
+        ModLocale.Tick();
+        if (instance == null || instance.patches == null)
+            return;
+        var plugin = instance;
+        plugin.icons.BeginFrame();
+        plugin.stationLayout.Tick();
+        plugin.activeGrids.AddRange(plugin.grids.Values);
+        foreach (var grid in plugin.activeGrids)
+        {
             try
             {
-                harmony.PatchAll(typeof(Plugin).Assembly);
-                patches = harmony;
-                if (Chainloader.PluginInfos.TryGetValue("com.fums.priceindex", out var priceIndex) && priceIndex.Instance != null)
-                {
-                    priceSettings = priceIndex.Instance.Config;
-                    priceSettings.SettingChanged += PriceSettingsChanged;
-                    CraftPricing.Connect(priceIndex.Instance.GetType().Assembly);
-                }
+                if (grid.IsVisible)
+                    grid.Tick(plugin.batchSize.Value);
+                else
+                    plugin.CloseGrid(grid.PanelId);
             }
-            catch (Exception exception)
+            catch (Exception error)
             {
-                harmony.UnpatchSelf();
-                Logger.LogError(exception);
+                Report(error);
+                plugin.CloseGrid(grid.PanelId);
+                plugin.restoringStock = true;
+                try { grid.RestoreStockView(); }
+                catch (Exception fallbackError) { Report(fallbackError); }
+                finally { plugin.restoringStock = false; }
             }
         }
-
-        private void Update()
+        plugin.activeGrids.Clear();
+        try { CraftPurchase.Tick(plugin.restorePurchase); }
+        catch (Exception error)
         {
-            CraftSettings.RefreshLabels();
-            CraftTooltip.Tick();
+            CraftPurchase.Clear();
+            Report(error);
         }
-
-        private void OnDestroy()
+        try { plugin.tooltip.Tick(); }
+        catch (Exception error)
         {
-            if (priceSettings != null)
-                priceSettings.SettingChanged -= PriceSettingsChanged;
-            CraftPopup.Close();
-            CraftDrag.Reset();
-            CraftTooltip.Reset();
-            RecipeTile.ClearPool();
-            RecipeOutput.Clear();
-            CraftPricing.Disconnect();
-            CraftSettings.Dispose();
-            patches?.UnpatchSelf();
+            Report(error);
+            plugin.tooltip.Dispose();
         }
+    }
 
-        private static void PriceSettingsChanged(object sender, SettingChangedEventArgs e) => RecipeOutput.ClearAppearance();
+    internal static CraftPurchaseOrigin? PurchaseOrigin(ProduceView detail)
+    {
+        var panel = detail.GetComponentInParent<ProductionPanel>();
+        return panel != null && instance.grids.TryGetValue(panel.Pointer, out var grid)
+            ? grid.PurchaseOrigin(detail) : null;
+    }
+
+    private bool RestorePurchase(CraftPurchaseOrigin origin)
+    {
+        foreach (var grid in grids.Values)
+            if (grid.RestorePurchase(origin))
+                return true;
+        return false;
+    }
+
+    private void CloseGrid(IntPtr panel)
+    {
+        if (!grids.Remove(panel, out var grid))
+            return;
+        try { grid.Dispose(); }
+        catch (Exception error) { Report(error); }
     }
 
     [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.ShowProduceView))]
-    internal static class ShowRecipeGrid
+    private static class OpenGrid
     {
         private static bool Prefix(ProductionPanel __instance, ItemUiContext __0, ProduceView __1,
-            bool __2, ItemsProducerBase __3, ProduceView ____produceViewTemplate, RectTransform ____container,
-            TextMeshProUGUI ____header, ValidationInputField ____searchInputField,
-            ref Dictionary<BaseHideoutScheme, IProduceView> ____views,
-            ref AsyncViewList<ProductionScheme, ProduceView>? ____viewList, ref Task<bool> __result)
+            bool __2, ItemsProducerBase __3, ref ShowTask __result)
         {
-            // Special providers have their own screens or use a dedicated production template.
-            if (!CraftSettings.EnableGrid.Value || __1 != ____produceViewTemplate ||
-                !__instance.isActiveAndEnabled || ____container == null || ____header == null)
+            var plugin = instance;
+            if (plugin.restoringStock || !plugin.enableGrid.Value || __1 == null || __1 != __instance._produceViewTemplate ||
+                __0 == null || __3 == null || !__instance.isActiveAndEnabled)
                 return true;
 
-            var grid = __instance.GetComponent<CraftGrid>();
-            if (grid == null)
-                grid = __instance.gameObject.AddComponent<CraftGrid>();
+            var id = __instance.Pointer;
+            plugin.CloseGrid(id);
+            try
+            {
+                var handled = NativeTask.FromResult(true);
+                var grid = CraftGrid.TryCreate(__instance, __0, __1, __2, __3, plugin.icons, plugin.rowCount.Value);
+                if (grid == null)
+                    return true;
+                plugin.grids.Add(id, grid);
+                grid.AttachViews();
+                __result = handled;
+                return false;
+            }
+            catch (Exception error)
+            {
+                Report(error);
+                plugin.CloseGrid(id);
+                return true;
+            }
+        }
+    }
 
-            if (!grid.Attach(__instance, ____container, ____searchInputField, ____header, __0, __1, __3, __2))
+    [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.Close))]
+    private static class ClosePatch
+    {
+        private static void Prefix(ProductionPanel __instance) => instance.CloseGrid(__instance.Pointer);
+    }
+
+    [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.Search))]
+    private static class SearchPatch
+    {
+        private static bool Prefix(ProductionPanel __instance, string __0)
+        {
+            if (!instance.grids.TryGetValue(__instance.Pointer, out var grid))
                 return true;
 
-            ____views = grid.Details;
-            ____viewList = null;
-            __result = Task.FromResult(true);
+            grid.Search(__0);
             return false;
         }
     }
 
-    [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.UpdateOrder))]
-    internal static class SyncRecipeOrder
+    [HarmonyPatch(typeof(AreaWorldPanel), nameof(AreaWorldPanel.PointerEnterHandler), new Type[] { })]
+    private static class StationTooltipEnterPatch
     {
-        private static void Postfix(ProductionPanel __instance) =>
-            __instance.GetComponent<CraftGrid>()?.RefreshOrder();
+        private static void Postfix(AreaWorldPanel __instance)
+        {
+            try { Tooltip.Station(__instance); }
+            catch (Exception error) { Report(error); }
+        }
     }
 
-    [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.UpdateViews))]
-    internal static class UpdateRecipeState
+    [HarmonyPatch(typeof(AreaWorldPanel), nameof(AreaWorldPanel.PointerExitHandler), new Type[] { })]
+    private static class StationTooltipExitPatch
     {
-        private static void Postfix(ProductionPanel __instance) =>
-            __instance.GetComponent<CraftGrid>()?.InvalidateAvailability();
+        private static void Postfix(AreaWorldPanel __instance) => Tooltip.Leave(__instance);
     }
 
-    [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.Close))]
-    internal static class CloseRecipeGrid
+    [HarmonyPatch(typeof(HideoutScreenOverlay), nameof(HideoutScreenOverlay.AreaSelected))]
+    private static class StationNavigationPatch
     {
-        private static void Prefix(ProductionPanel __instance) =>
-            __instance.GetComponent<CraftGrid>()?.Detach();
-    }
+        private static bool Prefix(HideoutScreenOverlay __instance, AreaData __0, bool __1, ref NativeTask __result)
+        {
+            if (!instance.openWithoutZoom.Value || !__1 || __0?.Template == null ||
+                !__instance.isActiveAndEnabled || !__instance._canSelectArea)
+                return true;
 
-    [HarmonyPatch(typeof(ProductionPanel), nameof(ProductionPanel.Search))]
-    internal static class SearchRecipes
-    {
-        private static bool Prefix(ProductionPanel __instance, string __0) =>
-            __instance.GetComponent<CraftGrid>()?.ApplySearch(__0) != true;
-    }
+            var rear = __instance._hideoutRear;
+            var substrate = __instance._areaSubstrate;
+            if (rear == null || rear.Closed || rear.FirstPerson || substrate == null)
+                return true;
 
-    [HarmonyPatch(typeof(AreaWorldPanel), nameof(AreaWorldPanel.PointerEnterHandler))]
-    internal static class ShowStationTooltip
-    {
-        private static void Postfix(AreaWorldPanel __instance) => CraftTooltip.Station(__instance);
-    }
-
-    [HarmonyPatch(typeof(AreaWorldPanel), nameof(AreaWorldPanel.PointerExitHandler))]
-    internal static class HideStationTooltip
-    {
-        private static void Postfix(AreaWorldPanel __instance) => CraftTooltip.Leave(__instance);
+            substrate.SelectArea(__0);
+            __result = NativeTask.CompletedTask;
+            return false;
+        }
     }
 
     [HarmonyPatch(typeof(HideoutCameraController), nameof(HideoutCameraController.SwitchCamera))]
-    internal static class ProtectTextInput
+    private static class CameraInputPatch
     {
-        private static bool Prefix() => !CraftTextInput.IsEditing && !CraftGrid.SearchIsFocused;
+        private static bool Prefix() => !instance.grids.Values.Any(grid => grid.IsEditing);
     }
 
     [HarmonyPatch(typeof(FreeSpaceCameraMover), nameof(FreeSpaceCameraMover.Rotate))]
-    internal static class ProtectTextInputInFreeCamera
+    private static class CameraRotationPatch
     {
-        private static bool Prefix() => !CraftTextInput.IsEditing && !CraftGrid.SearchIsFocused;
+        private static bool Prefix() => !instance.grids.Values.Any(grid => grid.IsEditing);
     }
+}
+
+public sealed class HideoutDriver(IntPtr pointer) : MonoBehaviour(pointer)
+{
+    private void LateUpdate() => Plugin.Tick();
 }

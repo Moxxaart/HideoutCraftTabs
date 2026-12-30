@@ -1,29 +1,37 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>netstandard2.1</TargetFramework>
-    <LangVersion>10.0</LangVersion>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>HideoutCraftTabs</AssemblyName>
+    <Version>1.0.0</Version>
+    <Authors>Moxxaart</Authors>
     <Nullable>enable</Nullable>
-    <Version>0.4.19</Version>
-    <ManagedPath>$(SPTPath)/EscapeFromTarkov_Data/Managed</ManagedPath>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InteropPath>$(SPTPath)/BepInEx/interop</InteropPath>
     <BepInExPath>$(SPTPath)/BepInEx/core</BepInExPath>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="0Harmony" HintPath="$(BepInExPath)/0Harmony.dll" Private="false" />
-    <Reference Include="BepInEx" HintPath="$(BepInExPath)/BepInEx.dll" Private="false" />
-    <Reference Include="Assembly-CSharp" HintPath="$(ManagedPath)/Assembly-CSharp.dll" Private="false" />
-    <Reference Include="Comfort" HintPath="$(ManagedPath)/Comfort.dll" Private="false" />
-    <Reference Include="Newtonsoft.Json" HintPath="$(ManagedPath)/Newtonsoft.Json.dll" Private="false" />
-    <Reference Include="Sirenix.Serialization" HintPath="$(ManagedPath)/Sirenix.Serialization.dll" Private="false" />
-    <Reference Include="Unity.TextMeshPro" HintPath="$(ManagedPath)/Unity.TextMeshPro.dll" Private="false" />
-    <Reference Include="UnityEngine" HintPath="$(ManagedPath)/UnityEngine.dll" Private="false" />
-    <Reference Include="UnityEngine.CoreModule" HintPath="$(ManagedPath)/UnityEngine.CoreModule.dll" Private="false" />
-    <Reference Include="UnityEngine.InputLegacyModule" HintPath="$(ManagedPath)/UnityEngine.InputLegacyModule.dll" Private="false" />
-    <Reference Include="UnityEngine.IMGUIModule" HintPath="$(ManagedPath)/UnityEngine.IMGUIModule.dll" Private="false" />
-    <Reference Include="UnityEngine.ImageConversionModule" HintPath="$(ManagedPath)/UnityEngine.ImageConversionModule.dll" Private="false" />
-    <Reference Include="UnityEngine.TextRenderingModule" HintPath="$(ManagedPath)/UnityEngine.TextRenderingModule.dll" Private="false" />
-    <Reference Include="UnityEngine.UI" HintPath="$(ManagedPath)/UnityEngine.UI.dll" Private="false" />
-    <Reference Include="UnityEngine.UIModule" HintPath="$(ManagedPath)/UnityEngine.UIModule.dll" Private="false" />
+    <Using Include="Moxxaart.Spt5" />
     <None Update="locales/*.json" CopyToOutputDirectory="PreserveNewest" />
-    <EmbeddedResource Include="assets/*.png" />
+    <EmbeddedResource Include="assets/gear.png" LogicalName="HideoutCraftTabs.assets.gear.png" />
+    <Reference Include="0Harmony" HintPath="$(BepInExPath)/0Harmony.dll" Private="false" />
+    <Reference Include="BepInEx.Core" HintPath="$(BepInExPath)/BepInEx.Core.dll" Private="false" />
+    <Reference Include="BepInEx.Unity.IL2CPP" HintPath="$(BepInExPath)/BepInEx.Unity.IL2CPP.dll" Private="false" />
+    <Reference Include="Il2CppInterop.Runtime" HintPath="$(BepInExPath)/Il2CppInterop.Runtime.dll" Private="false" />
+    <Reference Include="Assembly-CSharp" HintPath="$(InteropPath)/Assembly-CSharp.dll" Private="false" />
+    <Reference Include="BitPacking" HintPath="$(InteropPath)/BitPacking.dll" Private="false" />
+    <Reference Include="Comfort" HintPath="$(InteropPath)/Comfort.dll" Private="false" />
+    <Reference Include="CoreServices" HintPath="$(InteropPath)/CoreServices.dll" Private="false" />
+    <Reference Include="Diz.Binding" HintPath="$(InteropPath)/Diz.Binding.dll" Private="false" />
+    <Reference Include="Il2Cppmscorlib" HintPath="$(InteropPath)/Il2Cppmscorlib.dll" Private="false" />
+    <Reference Include="Il2CppSystem.Core" HintPath="$(InteropPath)/Il2CppSystem.Core.dll" Private="false" />
+    <Reference Include="Sirenix.Serialization" HintPath="$(InteropPath)/Sirenix.Serialization.dll" Private="false" />
+    <Reference Include="Unity.TextMeshPro" HintPath="$(InteropPath)/Unity.TextMeshPro.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(InteropPath)/UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine.ImageConversionModule" HintPath="$(InteropPath)/UnityEngine.ImageConversionModule.dll" Private="false" />
+    <Reference Include="UnityEngine.IMGUIModule" HintPath="$(InteropPath)/UnityEngine.IMGUIModule.dll" Private="false" />
+    <Reference Include="UnityEngine.InputLegacyModule" HintPath="$(InteropPath)/UnityEngine.InputLegacyModule.dll" Private="false" />
+    <Reference Include="UnityEngine.TextRenderingModule" HintPath="$(InteropPath)/UnityEngine.TextRenderingModule.dll" Private="false" />
+    <Reference Include="UnityEngine.UI" HintPath="$(InteropPath)/UnityEngine.UI.dll" Private="false" />
+    <Reference Include="UnityEngine.UIModule" HintPath="$(InteropPath)/UnityEngine.UIModule.dll" Private="false" />
   </ItemGroup>
 </Project>

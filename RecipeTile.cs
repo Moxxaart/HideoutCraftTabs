@@ -1,386 +1,317 @@
-using System;
-using System.Collections.Generic;
-using EFT;
-using EFT.UI;
-using JsonType;
+using EFT.Hideout;
+using Il2CppInterop.Runtime;
 using TMPro;
 using UnityEngine;
-using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
-namespace HideoutCraftTabs
+namespace HideoutCraftTabs;
+
+internal sealed class RecipeTile
 {
-    internal sealed class RecipeTile : MonoBehaviour
+    private static readonly Color FrameColor = new Color32(63, 70, 73, 255);
+    private static Sprite? tintGradient;
+    private readonly RectTransform rect;
+    private readonly CanvasGroup visibility;
+    private readonly Image frame;
+    private readonly Image background;
+    private readonly Image icon;
+    private readonly TMP_Text name;
+    private readonly TMP_Text count;
+    private readonly RectTransform fill;
+    private TMP_Text? priceText;
+    private RectTransform? pricePlate;
+    private CraftPriceTag? displayedPrice;
+    private Sprite? displayedSprite;
+    private Color displayedBackground = RecipeArtwork.Neutral;
+    private Color displayedBorder = FrameColor;
+    private float displayedIconOpacity = 1;
+    private bool complete;
+    private bool producing;
+    private int styleRevision = -1;
+    private Recipe? dragEntry;
+    private int revision;
+
+    internal RecipeTile(RectTransform parent, TMP_FontAsset font, CraftTabs tabs, Action<Recipe> select)
     {
-        private static readonly Color Idle = new Color32(63, 70, 73, 255);
-        private static readonly Color Neutral = new Color32(35, 39, 44, 255);
-        private static readonly Stack<RecipeTile> Pool = new();
-        private static Transform? poolHost;
-        private static RecipeTile? template;
-        private static Sprite? gradient;
-        [SerializeField] private Image border = null!;
-        [SerializeField] private Image icon = null!;
-        [SerializeField] private Image tint = null!;
-        [SerializeField] private Image pricePlate = null!;
-        [SerializeField] private CanvasGroup edgeFade = null!;
-        [SerializeField] private TextMeshProUGUI caption = null!;
-        [SerializeField] private TextMeshProUGUI status = null!;
-        [SerializeField] private TextMeshProUGUI price = null!;
-        private CraftGrid? owner;
-        private bool selected;
-        private bool finished;
-        private float edgeVisibleFraction = -1f;
-        private Sprite? currentIcon;
-        internal bool HasIcon => currentIcon != null;
-        [SerializeField] private CraftRecipeHover hover = null!;
-
-        internal RecipeEntry? Entry { get; private set; }
-        internal RectTransform Rect => (RectTransform)transform;
-
-        private void BuildTemplate()
+        rect = CraftUi.Rect(parent, "Recipe cell");
+        rect.pivot = Vector2.up;
+        rect.anchorMin = rect.anchorMax = Vector2.up;
+        rect.sizeDelta = Vector2.one * CraftGrid.CellSize;
+        visibility = rect.gameObject.AddComponent<CanvasGroup>();
+        frame = CraftUi.Image(rect, FrameColor, true);
+        CraftUi.UseCellBorder(frame);
+        var button = rect.gameObject.AddComponent<Button>();
+        button.targetGraphic = frame;
+        UnityEngine.Events.UnityAction click = new Action(() =>
         {
-            edgeFade = Rect.gameObject.AddComponent<CanvasGroup>();
-            border = CraftGrid.Fill(Rect.gameObject, Idle, true);
-            CraftUi.UseBorderOnly(border);
-            var inner = CraftGrid.NewRect("Tile background", Rect);
-            CraftGrid.Stretch(inner, Vector2.one, -Vector2.one);
-            CraftGrid.Fill(inner.gameObject, new Color32(8, 10, 12, 255));
-            var tintRect = CraftGrid.NewRect("Item rarity background", inner);
-            CraftGrid.Stretch(tintRect, Vector2.zero, Vector2.zero);
-            tint = CraftGrid.Fill(tintRect.gameObject, Neutral);
-            tint.sprite = BackgroundGradient();
-
-            var graphic = CraftGrid.NewRect("Result icon", inner);
-            CraftGrid.Stretch(graphic, new Vector2(2f, 8f), new Vector2(-2f, -12f));
-            icon = CraftGrid.Fill(graphic.gameObject, Color.white);
-            icon.preserveAspect = true;
-            icon.enabled = false;
-
-            var label = CraftGrid.NewRect("Item short name", inner);
-            label.anchorMin = Vector2.up;
-            label.anchorMax = Vector2.one;
-            label.offsetMin = new Vector2(2f, -13f);
-            label.offsetMax = new Vector2(-3f, -1f);
-            caption = label.gameObject.AddComponent<TextMeshProUGUI>();
-            caption.fontSize = 11f;
-            caption.alignment = TextAlignmentOptions.TopRight;
-            caption.enableWordWrapping = false;
-            caption.color = new Color32(218, 225, 227, 255);
-            caption.overflowMode = TextOverflowModes.Ellipsis;
-            caption.raycastTarget = false;
-            caption.fontSizeMin = 8f;
-            caption.fontSizeMax = 11f;
-            caption.enableAutoSizing = true;
-
-            var badge = CraftGrid.NewRect("Craft status", inner);
-            badge.anchorMin = new Vector2(0.5f, 0f);
-            badge.anchorMax = Vector2.right;
-            badge.offsetMin = new Vector2(2f, 2f);
-            badge.offsetMax = new Vector2(-2f, 15f);
-            status = badge.gameObject.AddComponent<TextMeshProUGUI>();
-            status.fontSize = 11f;
-            status.fontSizeMin = 7f;
-            status.fontSizeMax = 11f;
-            status.enableAutoSizing = true;
-            status.enableWordWrapping = false;
-            status.overflowMode = TextOverflowModes.Ellipsis;
-            status.alignment = TextAlignmentOptions.MidlineRight;
-            status.raycastTarget = false;
-            status.enabled = false;
-
-            var priceRect = CraftGrid.NewRect("Result price", inner);
-            priceRect.anchorMin = Vector2.zero;
-            priceRect.anchorMax = new Vector2(0.5f, 0f);
-            priceRect.offsetMin = new Vector2(2f, 2f);
-            priceRect.offsetMax = new Vector2(-1f, 15f);
-            pricePlate = CraftUi.Panel(priceRect, new Color32(8, 12, 15, 225), rounded: true);
-            var priceLabel = CraftGrid.NewRect("Price label", priceRect);
-            CraftGrid.Stretch(priceLabel, new Vector2(1f, 0f), new Vector2(-1f, 0f));
-            price = priceLabel.gameObject.AddComponent<TextMeshProUGUI>();
-            price.fontSize = 11f;
-            price.fontSizeMin = 7f;
-            price.fontSizeMax = 11f;
-            price.enableAutoSizing = true;
-            price.enableWordWrapping = false;
-            price.overflowMode = TextOverflowModes.Ellipsis;
-            price.alignment = TextAlignmentOptions.Midline;
-            price.raycastTarget = false;
-            priceRect.gameObject.SetActive(false);
-
-            Rect.gameObject.AddComponent<RecipePointer>();
-            hover = Rect.gameObject.AddComponent<CraftRecipeHover>();
-        }
-
-        private void BindInput()
+            if (Entry is { } recipe)
+                select(recipe);
+        });
+        button.onClick.AddListener(click);
+        var gestures = new CraftPointer(rect);
+        gestures.Enter = () =>
         {
-            var input = GetComponent<RecipePointer>();
-            input.Bind(() =>
-            {
-                if (Entry != null)
-                    owner?.Select(Entry);
-            }, null, onRightClick: position =>
-            {
-                if (Entry != null)
-                    owner?.ShowRecipeMenu(Entry.Scheme, position);
-            });
-            hover.ResultImage = icon;
-        }
-
-        internal static RecipeTile Rent(RectTransform parent, TMP_FontAsset? font)
+            if (Entry is { } recipe)
+                Plugin.Tooltip.Recipe(rect, recipe.Scheme);
+        };
+        gestures.Exit = () => Plugin.Tooltip.Leave(rect);
+        gestures.RightClick = data =>
         {
-            RecipeTile tile;
-            if (Pool.Count == 0)
-            {
-                if (template == null)
-                {
-                    var rect = CraftGrid.NewRect("Recipe tile", PoolHost());
-                    rect.gameObject.SetActive(false);
-                    template = rect.gameObject.AddComponent<RecipeTile>();
-                    template.BuildTemplate();
-                }
-                tile = Instantiate(template, parent, false);
-                tile.BindInput();
-            }
-            else
-            {
-                tile = Pool.Pop();
-                tile.Rect.SetParent(parent, false);
-            }
-            tile.caption.font = tile.price.font = tile.status.font = font;
-            return tile;
-        }
-
-        internal void Park()
+            if (Entry is { } recipe)
+                tabs.RecipeMenu(recipe, data.position);
+        };
+        gestures.BeginDrag = data =>
         {
-            Recycle();
-            if (Pool.Count >= 96)
-            {
-                UnityEngine.Object.Destroy(Rect.gameObject);
+            if (Entry is not { } recipe)
                 return;
-            }
-            Rect.SetParent(PoolHost(), false);
-            Pool.Push(this);
-        }
-
-        private static Transform PoolHost()
+            dragEntry = recipe;
+            tabs.BeginRecipeDrag(recipe, recipe.Artwork.Sprite, data);
+        };
+        gestures.Drag = data =>
         {
-            if (poolHost == null)
-            {
-                poolHost = new GameObject("Hideout Craft Tabs cell pool").transform;
-                DontDestroyOnLoad(poolHost.gameObject);
-            }
-            return poolHost;
-        }
-
-        internal static void ClearPool()
+            if (dragEntry != null)
+                tabs.MoveDrag(data);
+        };
+        gestures.EndDrag = () =>
         {
-            Pool.Clear();
-            if (poolHost != null)
-                UnityEngine.Object.Destroy(poolHost.gameObject);
-            poolHost = null;
-            template = null;
-        }
-
-        internal void Bind(CraftGrid grid, RecipeEntry entry, bool isSelected, bool showPrice, bool useItemBackground)
-        {
-            owner = grid;
-            Entry = entry;
-            hover.Grid = grid;
-            hover.Scheme = entry.Scheme;
-            caption.text = entry.ShortName;
-            selected = isSelected;
-            SetIcon(entry.Output.Icon?.Sprite);
-            tint.color = ResolveBackground(entry, useItemBackground);
-            ApplyPrice(entry.Output, showPrice);
-            RefreshStyle();
-            Rect.gameObject.SetActive(true);
-        }
-
-        internal void Recycle()
-        {
-            Rect.gameObject.SetActive(false);
-            owner = null;
-            Entry = null;
-            hover.Grid = null;
-            hover.Scheme = null;
-        }
-
-        internal void RefreshStyle()
-        {
-            if (Entry == null)
+            if (dragEntry == null)
                 return;
+            dragEntry = null;
+            tabs.EndDrag();
+        };
 
-            var entry = Entry;
-            finished = entry.Complete;
-            icon.color = new Color(1f, 1f, 1f, !CraftSettings.DimUnfulfilled.Value ||
-                entry.Available || entry.Producing || entry.Complete ? 1f : 0.58f);
-            status.enabled = entry.Complete || entry.Producing || entry.Scheme.count > 1;
-            status.text = entry.Complete ? "✓" : entry.Producing ? "◷" : $"×{entry.Scheme.count}";
-            var ready = CraftSettings.FinishedColor.Value;
-            status.color = entry.Complete ? new Color(ready.r, ready.g, ready.b, 1f) : new Color32(185, 205, 205, 255);
-            RefreshBorder();
-        }
+        fill = CraftUi.Rect(rect, "Item background");
+        CraftUi.Stretch(fill, Vector2.one, -Vector2.one);
+        CraftUi.Image(fill, new Color32(8, 10, 12, 255));
+        var tint = CraftUi.Rect(fill, "Item rarity background");
+        CraftUi.Stretch(tint, Vector2.zero, Vector2.zero);
+        background = CraftUi.Image(tint, RecipeArtwork.Neutral);
+        background.sprite = TintGradient();
+        var art = CraftUi.Rect(fill, "Item icon");
+        CraftUi.Stretch(art, new Vector2(2, 8), new Vector2(-2, -12));
+        icon = CraftUi.Image(art, Color.white);
+        icon.preserveAspect = true;
+        icon.enabled = false;
 
-        internal void UpdateAppearance(bool showPrice, bool useItemBackground)
+        name = CraftUi.Label(fill, "Item name", font, 11);
+        name.alignment = TextAlignmentOptions.TopRight;
+        CraftUi.Stretch(name.rectTransform, new Vector2(2, 0), new Vector2(-2, -1));
+        count = CraftUi.Label(fill, "Craft result status", font, 11);
+        count.alignment = TextAlignmentOptions.MidlineRight;
+        count.enableAutoSizing = true;
+        count.fontSizeMin = 7;
+        count.fontSizeMax = 11;
+        CraftUi.Box(count.rectTransform, new Vector2(.5f, 0), Vector2.right, new Vector2(1, 2), new Vector2(-2, 15));
+    }
+
+    internal Recipe? Entry { get; private set; }
+
+    internal void Bind(Recipe recipe)
+    {
+        Entry = recipe;
+        revision = -1;
+        name.text = recipe.Artwork.ShortName;
+        count.text = "";
+        rect.gameObject.SetActive(true);
+    }
+
+    internal void Place(Vector2 position, float side, float alpha)
+    {
+        if (rect.anchoredPosition != position)
+            rect.anchoredPosition = position;
+        if (rect.sizeDelta.x != side)
+            rect.sizeDelta = Vector2.one * side;
+        visibility.alpha = alpha;
+    }
+
+    internal void Refresh(bool selected, ItemsProducerBase producer, int statusRevision, CraftPrices? pricing,
+        bool? available, bool dimUnfulfilled)
+    {
+        if (Entry is not { } recipe)
+            return;
+
+        if (revision != statusRevision || styleRevision != CraftSettings.Revision)
         {
-            if (Entry == null)
-                return;
-            tint.color = ResolveBackground(Entry, useItemBackground);
-            ApplyPrice(Entry.Output, showPrice);
+            revision = statusRevision;
+            styleRevision = CraftSettings.Revision;
+            complete = producer.CompleteItemsStorage?.GetItemsCount(recipe.Id) > 0;
+            producing = producer.ProducingItems?.ContainsKey(recipe.Id) == true;
+            count.text = complete ? "✓" : producing ? "◷" : recipe.Count > 1 ? $"×{recipe.Count}" : "";
+            var readyColor = CraftSettings.FinishedColor.Value;
+            count.color = complete ? new Color(readyColor.r, readyColor.g, readyColor.b, 1) : Color.white;
         }
-
-        private static Color ResolveBackground(RecipeEntry entry, bool useItemBackground)
+        Color border = selected ? CraftSettings.SelectedBorderColor.Value :
+            complete ? CraftSettings.FinishedColor.Value :
+            available == true ? CraftSettings.FulfilledBorderColor.Value : FrameColor;
+        if (displayedBorder != border)
         {
-            if (!useItemBackground)
-                return Neutral;
-            if (entry.Output.ResolvedBackground is Color resolved)
-                return resolved;
-
-            var color = BackgroundColor(entry.Output);
-            if (entry.Output.ColorComplete || CraftPricing.Instance == null)
-                entry.Output.ResolvedBackground = color;
-            return color;
+            displayedBorder = border;
+            frame.color = border;
         }
-
-        private static Color BackgroundColor(RecipeOutput output)
+        float opacity = dimUnfulfilled && available == false && !complete && !producing ? .58f : 1;
+        if (displayedIconOpacity != opacity)
         {
-            if (output.Template == null)
-                return Neutral;
-
-            var source = output.Background ?? output.Template.BackgroundColor.ToColor();
-            source.a = 1f;
-            return Color.Lerp(Neutral, source, 0.70f);
+            displayedIconOpacity = opacity;
+            icon.color = new Color(1, 1, 1, opacity);
         }
-
-        private void ApplyPrice(RecipeOutput output, bool showPrice)
+        var sprite = recipe.Artwork.Sprite;
+        if (displayedSprite != sprite)
         {
-            bool visible = showPrice && output.Price != null;
-            if (visible)
-            {
-                price.text = output.Price!;
-                price.color = output.PriceColor;
-            }
-
-            if (pricePlate.gameObject.activeSelf != visible)
-                pricePlate.gameObject.SetActive(visible);
-        }
-
-        internal void SetEdgeFade(float visibleFraction)
-        {
-            if (edgeVisibleFraction == visibleFraction)
-                return;
-            edgeVisibleFraction = visibleFraction;
-            edgeFade.alpha = visibleFraction <= 0f ? 0f :
-                Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(visibleFraction + 0.16f));
-            edgeFade.blocksRaycasts = visibleFraction > 0f;
-        }
-
-        internal void Place(Vector2 position, float side)
-        {
-            var size = Vector2.one * side;
-            if (Rect.anchorMin != Vector2.up)
-                Rect.anchorMin = Rect.anchorMax = Rect.pivot = Vector2.up;
-            if (Rect.anchoredPosition != position)
-                Rect.anchoredPosition = position;
-            if (Rect.sizeDelta != size)
-                Rect.sizeDelta = size;
-        }
-
-        internal void UpdateIcon()
-        {
-            if (Entry == null)
-                return;
-            SetIcon(Entry.Output.Icon?.Sprite);
-        }
-
-        private void SetIcon(Sprite? sprite)
-        {
-            if (ReferenceEquals(currentIcon, sprite))
-                return;
-            currentIcon = sprite;
+            displayedSprite = sprite;
             icon.sprite = sprite;
             icon.enabled = sprite != null;
         }
-
-        internal void SetSelected(bool active)
+        Color tint = RecipeArtwork.Neutral;
+        if (CraftSettings.UseItemBackground.Value)
         {
-            selected = active;
-            RefreshBorder();
+            if (pricing?.BackgroundOf(recipe.Artwork) is { } priceTint)
+            {
+                priceTint.a = 1;
+                tint = Color.Lerp(RecipeArtwork.Neutral, priceTint, .70f);
+            }
+            else
+                tint = recipe.Artwork.Color;
         }
-
-        private void RefreshBorder() => border.color = selected ? CraftSettings.SelectedBorderColor.Value
-            : finished ? CraftSettings.FinishedColor.Value
-            : Entry?.Available == true ? CraftSettings.FulfilledBorderColor.Value : Idle;
-
-        private static Sprite BackgroundGradient()
+        if (displayedBackground != tint)
         {
-            if (gradient != null)
-                return gradient;
-
-            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false)
-            {
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear
-            };
-            texture.SetPixels32(new Color32[]
-            {
-                new Color32(255, 255, 255, 28), new Color32(255, 255, 255, 28),
-                new Color32(255, 255, 255, 105), new Color32(255, 255, 255, 105)
-            });
-            texture.Apply(false, true);
-            gradient = Sprite.Create(texture, new Rect(0, 0, 2, 2), Vector2.one * 0.5f);
-            return gradient;
+            displayedBackground = tint;
+            background.color = displayedBackground;
         }
+        ShowPrice(pricing?.PriceOf(recipe.Artwork));
+
     }
 
-    internal sealed class RecipePointer : MonoBehaviour, IPointerClickHandler, IPointerEnterHandler, IPointerExitHandler
+    private void ShowPrice(CraftPriceTag? price)
     {
-        private Action? select;
-        private Action<Vector2>? rightClick;
-        private Func<string>? label;
-        private Action<bool>? hover;
-        private SimpleTooltip? activeTooltip;
-
-        internal void Bind(Action? onSelect, Func<string>? getLabel, Action<bool>? setHover = null,
-            Action<Vector2>? onRightClick = null)
+        if (price == displayedPrice)
+            return;
+        displayedPrice = price;
+        if (price == null)
         {
-            select = onSelect;
-            label = getLabel;
-            hover = setHover;
-            rightClick = onRightClick;
+            if (pricePlate != null)
+                pricePlate.gameObject.SetActive(false);
+            return;
         }
 
-        public void OnPointerClick(PointerEventData eventData)
+        if (pricePlate == null)
         {
-            if (eventData.button == PointerEventData.InputButton.Left)
-                select?.Invoke();
-            if (eventData.button == PointerEventData.InputButton.Right)
-                rightClick?.Invoke(eventData.position);
+            pricePlate = CraftUi.Rect(fill, "Result price");
+            CraftUi.Box(pricePlate, Vector2.zero, new Vector2(.5f, 0), new Vector2(2, 2), new Vector2(-1, 15));
+            CraftUi.Panel(pricePlate, new Color32(8, 12, 15, 225));
+            priceText = CraftUi.Caption(pricePlate, name.font, "", 11);
+            CraftUi.Stretch(priceText.rectTransform, new Vector2(2, 0), new Vector2(-2, 0));
+            priceText.enableAutoSizing = true;
+            priceText.fontSizeMin = 8;
+            priceText.fontSizeMax = 11;
         }
+        priceText!.text = price.Text;
+        priceText.color = price.Color;
+        pricePlate.gameObject.SetActive(true);
+    }
 
-        public void OnPointerEnter(PointerEventData eventData)
+    internal void Hide()
+    {
+        Plugin.Tooltip.Leave(rect);
+        dragEntry = null;
+        rect.gameObject.SetActive(false);
+        Entry = null;
+    }
+
+    private static Sprite TintGradient()
+    {
+        if (tintGradient != null)
+            return tintGradient;
+        var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false)
         {
-            hover?.Invoke(true);
-            var tooltip = ItemUiContext.Instance?.Tooltip;
-            if (tooltip != null && label != null)
-            {
-                string text = label();
-                if (string.IsNullOrEmpty(text))
-                    return;
-                activeTooltip = tooltip;
-                tooltip.Show(text, delay: 0.25f);
-            }
-        }
+            wrapMode = TextureWrapMode.Clamp,
+            filterMode = FilterMode.Bilinear
+        };
+        texture.SetPixel(0, 0, new Color(1, 1, 1, 28f / 255));
+        texture.SetPixel(1, 0, new Color(1, 1, 1, 28f / 255));
+        texture.SetPixel(0, 1, new Color(1, 1, 1, 105f / 255));
+        texture.SetPixel(1, 1, new Color(1, 1, 1, 105f / 255));
+        texture.Apply(false, true);
+        tintGradient = Sprite.Create(texture, new Rect(0, 0, 2, 2), Vector2.one * .5f);
+        return tintGradient;
+    }
+}
 
-        public void OnPointerExit(PointerEventData eventData) => HideTooltip();
-        private void OnDisable() => HideTooltip();
+internal static partial class CraftUi
+{
+    private static Sprite? cellBorder;
 
-        private void HideTooltip()
+    internal static void UseCellBorder(Image image)
+    {
+        if (cellBorder == null)
         {
-            if (activeTooltip != null)
-                activeTooltip.Close();
-            activeTooltip = null;
-            hover?.Invoke(false);
+            var texture = new Texture2D(3, 3, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
+            for (int y = 0; y < 3; y++)
+            for (int x = 0; x < 3; x++)
+                texture.SetPixel(x, y, Color.white);
+            texture.Apply(false, true);
+            cellBorder = Sprite.Create(texture, new Rect(0, 0, 3, 3), Vector2.one * .5f,
+                100, 0, SpriteMeshType.FullRect, Vector4.one);
         }
+        image.sprite = cellBorder;
+        image.type = UnityEngine.UI.Image.Type.Sliced;
+        image.fillCenter = false;
+    }
+
+    internal static RectTransform Rect(Transform parent, string name)
+    {
+        var rect = new GameObject(name, Il2CppType.Of<RectTransform>()).transform.Cast<RectTransform>();
+        rect.SetParent(parent, false);
+        return rect;
+    }
+
+    internal static void Box(RectTransform rect, Vector2 anchorMin, Vector2 anchorMax, Vector2 min, Vector2 max)
+    {
+        rect.anchorMin = anchorMin;
+        rect.anchorMax = anchorMax;
+        rect.offsetMin = min;
+        rect.offsetMax = max;
+    }
+
+    internal static void Stretch(RectTransform rect, Vector2 min, Vector2 max) =>
+        Box(rect, Vector2.zero, Vector2.one, min, max);
+
+    internal static Image Image(RectTransform rect, Color color, bool raycast = false)
+    {
+        var image = rect.gameObject.AddComponent<Image>();
+        image.color = color;
+        image.raycastTarget = raycast;
+        return image;
+    }
+
+    internal static TMP_Text Label(RectTransform parent, string name, TMP_FontAsset font, float size)
+    {
+        var rect = Rect(parent, name);
+        var label = rect.gameObject.AddComponent<TextMeshProUGUI>();
+        label.font = font;
+        label.fontSize = size;
+        label.enableWordWrapping = false;
+        label.overflowMode = TextOverflowModes.Ellipsis;
+        label.richText = false;
+        label.raycastTarget = false;
+        label.color = new Color32(217, 226, 224, 255);
+        return label;
+    }
+
+    internal static Scrollbar Scrollbar(RectTransform parent)
+    {
+        var track = Rect(parent, "Recipe scrollbar");
+        Box(track, Vector2.right, Vector2.one, new Vector2(-13, 6), new Vector2(-6, -6));
+        Image(track, new Color32(37, 49, 56, 255), true);
+        var area = Rect(track, "Sliding area");
+        Stretch(area, Vector2.one, -Vector2.one);
+        var handle = Rect(area, "Handle");
+        Stretch(handle, Vector2.zero, Vector2.zero);
+
+        var scrollbar = track.gameObject.AddComponent<Scrollbar>();
+        scrollbar.direction = UnityEngine.UI.Scrollbar.Direction.BottomToTop;
+        scrollbar.targetGraphic = Image(handle, new Color32(175, 190, 200, 255), true);
+        scrollbar.handleRect = handle;
+        scrollbar.value = 1;
+        return scrollbar;
     }
 }

@@ -1,875 +1,736 @@
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.Linq;
 using System.Diagnostics;
 using Comfort.Common;
 using EFT;
 using EFT.Hideout;
 using EFT.InventoryLogic;
 using EFT.UI;
-using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
-using FilterType = EFT.UI.FilterPanel.EFilterItemType;
+using Object = UnityEngine.Object;
+using NativeViews = Il2CppSystem.Collections.Generic.Dictionary<EFT.Hideout.BaseHideoutScheme, EFT.Hideout.IProduceView>;
+using NativeItems = Il2CppSystem.Collections.Generic.List<EFT.InventoryLogic.Item>;
 
-namespace HideoutCraftTabs
+namespace HideoutCraftTabs;
+
+internal sealed class CraftGrid : IDisposable
 {
-    internal sealed class CraftGrid : MonoBehaviour
+    internal const float CellSize = 64;
+    private const float Gap = 4;
+    private const float TopPadding = 2;
+    private const double TileBudgetMs = 2.5;
+    private const double RevealTimeoutMs = 300;
+    private const float TabBarSlot = 48;
+
+    private readonly ProductionPanel panel;
+    private readonly ItemUiContext context;
+    private readonly ProduceView template;
+    private readonly ItemsProducerBase producer;
+    private readonly RecipeIcons icons;
+    private readonly bool allowSearch;
+    private readonly NativeViews details = new();
+    private readonly List<Recipe> recipes = [];
+    private readonly List<Recipe> visibleRecipes = [];
+    private readonly Dictionary<int, RecipeTile> tiles = [];
+    private readonly Stack<RecipeTile> freeTiles = [];
+    private readonly List<int> retiredTiles = [];
+    private readonly RectTransform detailHost;
+    private readonly RectTransform root;
+    private readonly RectTransform gridFrame;
+    private readonly Image gridSurface;
+    private readonly LayoutElement controlsSize;
+    private readonly int rows;
+    private readonly bool autoFitColumns;
+    private readonly int fixedColumns;
+    private readonly RectTransform viewport;
+    private readonly RectTransform content;
+    private readonly CanvasGroup visibility;
+    private readonly ScrollRect scroll;
+    private readonly TextMeshProUGUI header;
+    private readonly TMP_FontAsset font;
+    private readonly bool headerWasActive;
+    private readonly ValidationInputField? stockSearch;
+    private readonly bool stockSearchWasActive;
+    private readonly CraftPopup popup = new();
+    private readonly CraftTabs tabs;
+    private readonly CraftStationSelection selection;
+    private readonly CraftSearch search;
+    private CraftCategories? categories;
+    private readonly ProductionEvents events;
+    private readonly Dictionary<string, bool> availability = new(StringComparer.Ordinal);
+    private Dictionary<string, NativeItems>? inventory;
+    private NativeItems? noIngredients;
+    private readonly Il2CppSystem.Action<string> start;
+    private readonly Il2CppSystem.Action<string> collect;
+    private readonly Il2CppSystem.Action<ProductionScheme> favoriteChanged;
+    private ProduceView? detail;
+    private Recipe? selected;
+    private Recipe? displayed;
+    private bool revealSelection;
+    private int columns;
+    private float cellSize = CellSize;
+    private float Step => cellSize + Gap;
+    private int nextPrice;
+    private int appearanceRevision = -1;
+    private int statusRevision;
+    private bool favoritesOnly;
+    private bool availableOnly;
+    private int nextCategoryRecipe;
+    private int categoryMask;
+    private bool categoriesBuilt;
+    private float nextProductionRefresh;
+    private bool disposed;
+    private string query = "";
+    private long revealStarted;
+
+    private CraftGrid(ProductionPanel panel, ItemUiContext context, ProduceView template, bool allowSearch,
+        ItemsProducerBase producer, RecipeIcons icons, List<ProductionScheme> schemes, int rows,
+        RectTransform container, TextMeshProUGUI header)
     {
-        private const float CellWidth = 64f;
-        private const float CellGap = 4f;
-        private const float GridTopPadding = 2f;
-        private const float PanelRightExtension = 4f;
-        private const double IconBudgetMs = 1.25;
-        private const double PriceBudgetMs = 1.5;
-        private const double GridRevealTimeoutMs = 300;
-        private static readonly FilterType[] Categories =
+        this.panel = panel;
+        this.context = context;
+        this.template = template;
+        this.allowSearch = allowSearch;
+        this.producer = producer;
+        this.icons = icons;
+        this.header = header;
+        this.rows = rows;
+        autoFitColumns = CraftSettings.AutoFitColumns.Value;
+        fixedColumns = CraftSettings.ColumnCount.Value;
+        headerWasActive = header.gameObject.activeSelf;
+        stockSearch = panel._searchInputField;
+        stockSearchWasActive = stockSearch != null && stockSearch.gameObject.activeSelf;
+        font = stockSearch?.textComponent?.font ?? header.font;
+
+        icons.BeginStation();
+        foreach (var scheme in schemes)
+            recipes.Add(new Recipe(scheme, icons.ForProduct(scheme.endProduct)));
+
+        root = CraftUi.Rect(container, "Hideout Craft Tabs layout");
+        detailHost = CraftUi.Rect(root, "Selected recipe slot");
+        try
         {
-            FilterType.All, FilterType.Weapon, FilterType.Magazine, FilterType.Ammo,
-            FilterType.Meds, FilterType.Food, FilterType.Knife, FilterType.Mod, FilterType.Grenade,
-            FilterType.Barter, FilterType.Rig, FilterType.Goggles, FilterType.Container, FilterType.Armor,
-            FilterType.Info, FilterType.Keys, FilterType.Special
-        };
+            var stack = root.gameObject.AddComponent<VerticalLayoutGroup>();
+            stack.spacing = 3;
+            stack.childControlHeight = stack.childControlWidth = stack.childForceExpandWidth = true;
+            stack.childForceExpandHeight = false;
+            var reservation = detailHost.gameObject.AddComponent<LayoutElement>();
+            reservation.flexibleWidth = 1;
+            var rect = template.transform.TryCast<RectTransform>();
+            reservation.minHeight = Mathf.Max(120, rect == null ? 0 :
+                Mathf.Max(rect.rect.height - 6, LayoutUtility.GetPreferredHeight(rect)));
+            var layout = detailHost.gameObject.AddComponent<VerticalLayoutGroup>();
+            layout.childControlHeight = layout.childControlWidth = layout.childForceExpandWidth = true;
+            layout.childForceExpandHeight = false;
 
-        private static readonly Color Panel = new Color32(11, 15, 18, 244);
-        private static readonly Color TextColor = new Color32(192, 195, 182, 255);
-        private readonly List<RecipeEntry> entries = new();
-        private readonly List<RecipeEntry> filtered = new();
-        private readonly Dictionary<int, RecipeTile> visibleTiles = new();
-        private readonly List<int> retired = new();
-        private readonly Stack<RecipeTile> spareTiles = new();
-        private readonly Dictionary<FilterType, FilterTab> tabs = new Dictionary<FilterType, FilterTab>();
-        private ProductionPanel? panel;
-        private ItemUiContext? itemUi;
-        private ItemsProducerBase? producer;
-        private ProduceView? detailTemplate;
-        private ProduceView? detail;
-        private RecipeEntry? shownDetail;
-        private RectTransform? detailHost;
-        private TextMeshProUGUI? productionHeader;
-        private bool stockHeaderWasActive;
-        private CraftTabBar? customTabs;
-        private ValidationInputField? searchField;
-        private CraftSearch? searchControl;
-        private static CraftSearch? activeSearch;
-        private bool stockSearchWasActive;
-        private bool allowSearch;
-        private bool availabilityDirty;
-        private Coroutine? buildIndex;
-        private bool indexReady;
-        private bool revealStarted;
-        private VerticalLayoutGroup? stationLayout;
-        private float originalSpacing;
-        private RectTransform? root;
-        private RectTransform? panelStack;
-        private RectTransform? grid;
-        private RectTransform? viewport;
-        private RectTransform? contents;
-        private LayoutElement? gridSize;
-        private CanvasGroup? gridVisibility;
-        private float lastGridWidth;
-        private float cellSize = CellWidth;
-        private int columnCount = 1;
-        private ScrollRect? scroll;
-        private TMP_FontAsset? font;
-        private static readonly CategoryRules CategoryFields = new();
-        private FilterType category = FilterType.All;
-        private RecipeEntry? selected;
-        private string search = string.Empty;
-        private bool favoritesOnly;
-        private bool availableOnly;
-        private bool initializationFailed;
-        private float nextRefresh;
-        private int availabilityRevision;
-        private ILookup<MongoID, Item>? stashInventory;
-        private long iconRevealWaitStarted;
+            var controlsSlot = CraftUi.Rect(root, "Craft controls slot");
+            controlsSize = controlsSlot.gameObject.AddComponent<LayoutElement>();
+            UpdateControlsHeight();
+            var controls = CraftUi.Rect(controlsSlot, "Tabs and recipes");
+            CraftUi.Stretch(controls, new Vector2(-8, 0), new Vector2(4, 0));
+            var station = panel.AreaData.Template.Type + "/" + panel.RelatedData.Type;
+            var tabStore = CraftTabStore.ForCurrentProfile();
+            selection = tabStore.SelectionFor(station);
+            tabs = new CraftTabs(this, controls, popup, font, context.Tooltip, tabStore, station, selection,
+                Plugin.DynamicTabWidth, Plugin.FixedTabWidth);
+            gridFrame = CraftUi.Rect(controls, "Recipe grid frame");
+            CraftUi.Stretch(gridFrame, Vector2.zero, new Vector2(0, -TabBarSlot));
+            gridSurface = CraftUi.Panel(gridFrame, CraftSettings.GridBackground(), true);
+            string initialQuery = stockSearch?.text ?? "";
+            if (selection.RecipeId is { } savedId && tabs.Includes(savedId) && recipes.Any(recipe => recipe.Id == savedId))
+                initialQuery = "";
+            if (stockSearch != null)
+                stockSearch.gameObject.SetActive(false);
+            search = new CraftSearch(this, gridFrame, popup, font, initialQuery);
+            AddCheck("favorites", 0, value => favoritesOnly = value);
+            AddCheck("available", .25f, value => availableOnly = value);
+            try { categories = new CraftCategories(); }
+            catch (Exception error) { Plugin.Report(error); }
 
-        internal static bool SearchIsFocused => activeSearch?.IsFocused == true;
-        internal Dictionary<BaseHideoutScheme, IProduceView> Details { get; } =
-            new Dictionary<BaseHideoutScheme, IProduceView>();
+            var scrollArea = CraftUi.Rect(gridFrame, "Recipe scroll area");
+            CraftUi.Stretch(scrollArea, Vector2.zero, new Vector2(0, -38));
+            CraftUi.Image(scrollArea, Color.clear, true);
+            scrollArea.SetAsFirstSibling();
+            viewport = CraftUi.Rect(scrollArea, "Recipe grid viewport");
+            CraftUi.Stretch(viewport, new Vector2(categories?.IsAvailable == true ? 48 : 7, 6), new Vector2(-19, -6));
+            viewport.gameObject.AddComponent<RectMask2D>();
+            content = CraftUi.Rect(viewport, "Recipe tiles");
+            content.pivot = Vector2.up;
+            CraftUi.Box(content, Vector2.up, Vector2.one, Vector2.zero, Vector2.zero);
+            visibility = content.gameObject.AddComponent<CanvasGroup>();
+            visibility.alpha = 0;
+            visibility.blocksRaycasts = false;
 
-        internal bool Attach(ProductionPanel workbench, RectTransform container, ValidationInputField input,
-            TextMeshProUGUI header, ItemUiContext itemContext, ProduceView template,
-            ItemsProducerBase itemsProducer, bool availableSearch)
-        {
-            if (initializationFailed || itemsProducer == null || itemContext == null || template == null)
-                return false;
-
-            Detach();
-            try
+            scroll = scrollArea.gameObject.AddComponent<ScrollRect>();
+            scroll.viewport = viewport;
+            scroll.content = content;
+            scroll.horizontal = false;
+            scroll.vertical = true;
+            scroll.movementType = ScrollRect.MovementType.Clamped;
+            scroll.scrollSensitivity = Step;
+            scroll.verticalScrollbar = CraftUi.Scrollbar(scrollArea);
+            scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.AutoHide;
+            header.gameObject.SetActive(true);
+            events = new ProductionEvents(producer);
+            start = new Action<string>(id =>
             {
-                iconRevealWaitStarted = Stopwatch.GetTimestamp();
-                var schemes = workbench.GetSortedSchemes(false).ToArray();
-                if (schemes.Length == 0)
-                    return false;
-
-                panel = workbench;
-                itemUi = itemContext;
-                detailTemplate = template;
-                producer = itemsProducer;
-                allowSearch = availableSearch;
-                productionHeader = header;
-                stockHeaderWasActive = header.gameObject.activeSelf;
-                header.gameObject.SetActive(true);
-                searchField = input;
-                search = input != null ? input.text.Trim() : string.Empty;
-                font = input != null && input.textComponent != null
-                    ? input.textComponent.font
-                    : TMP_Settings.defaultFontAsset;
-                RecipeOutput.StartProfile();
-                ReserveDetails(container, template);
-                BuildPanel(container);
-                customTabs!.Bind(this, workbench.AreaData.Template.Type + "/" + workbench.RelatedData.Type);
-                TightenStationLayout(container);
-                buildIndex = StartCoroutine(BuildRecipeIndex(schemes));
-                return true;
-            }
-            catch (Exception error)
+                panel.StartProducing(id);
+                events.Mark(ProductionChanges.All);
+            });
+            collect = new Action<string>(id =>
             {
-                Detach();
-                initializationFailed = true;
-                Plugin.Log.LogError(error);
-                return false;
-            }
+                panel.GetProducedItems(id);
+                events.Mark(ProductionChanges.All);
+            });
+            favoriteChanged = new Action<ProductionScheme>(scheme =>
+            {
+                panel.FavoriteSchemeUpdatedHandler(scheme);
+                events.Mark(ProductionChanges.Order);
+            });
+            Search(initialQuery);
+            OpenInitialRecipe();
         }
-
-        private IEnumerator BuildRecipeIndex(ProductionScheme[] schemes)
+        catch
         {
-            // Let the station draw its controls and reserve the grid and details before indexing.
-            yield return null;
-            var nativeRules = CategoryFields.Rules;
-            long slice = Stopwatch.GetTimestamp();
-            foreach (var scheme in schemes)
-            {
-                var entry = new RecipeEntry(scheme);
-                entries.Add(entry);
-                if (nativeRules != null && entry.Output.CategoryMask < 0)
-                    entry.Output.CategoryMask = Classify(entry.Output);
-                if (MillisecondsSince(slice) >= 2.5)
-                {
-                    yield return null;
-                    slice = Stopwatch.GetTimestamp();
-                }
-            }
-
-            if (nativeRules != null)
-            {
-                var inventory = MonoBehaviourSingleton<CommonUI>.Instantiated
-                    ? MonoBehaviourSingleton<CommonUI>.Instance.InventoryScreen : null;
-                var stash = inventory?._simpleStashPanel ?? inventory?.GetComponentInChildren<SimpleStashPanel>(true);
-                var filterPanel = stash?._filterPanel;
-                if (filterPanel != null && filterPanel._filterTabs?.Length == nativeRules.Length)
-                    BuildCategories(filterPanel, nativeRules);
-            }
-            indexReady = true;
-            buildIndex = null;
-            availabilityDirty = true;
-            RefreshVisibility(false);
+            try { events?.Dispose(); }
+            finally { DestroyLayout(); }
+            throw;
         }
+    }
 
-        internal bool ApplySearch(string text)
+    internal IntPtr PanelId => panel.Pointer;
+    internal bool IsVisible => !disposed && panel != null && root != null && root.gameObject.activeInHierarchy;
+    internal bool IsEditing => IsVisible && (popup.IsEditing || search.IsFocused);
+
+    private void OpenInitialRecipe()
+    {
+        var purchase = CraftPurchase.ReturningTo(panel.AreaData, panel.Session?.Pointer ?? IntPtr.Zero);
+        if (purchase != null && RestorePurchase(purchase))
+            return;
+
+        var storage = producer.CompleteItemsStorage;
+        if (storage?.CompleteItemsCount > 0)
         {
-            if (root == null)
-                return false;
-
-            search = text.Trim();
-            RefreshVisibility(true, waitForIcons: false);
-            return true;
-        }
-
-        internal void FilterUpdate() => RefreshVisibility(true);
-        internal bool ShowRecipeMenu(ProductionScheme scheme, Vector2 position) =>
-            customTabs != null && customTabs.ShowRecipeMenu(scheme._id, position);
-
-        internal void InvalidateAvailability() => availabilityDirty = true;
-
-        internal void RefreshOrder()
-        {
-            if (root == null || panel == null)
+            string? completeId = storage.FindCompleteItems().Item1;
+            if (!string.IsNullOrEmpty(completeId) && OpenRecipe(completeId))
                 return;
-
-            var order = panel.GetSortedSchemes(true).Select((scheme, index) => (scheme, index))
-                .ToDictionary(entry => entry.scheme, entry => entry.index);
-            entries.Sort((left, right) =>
-                (order.TryGetValue(left.Scheme, out var leftIndex) ? leftIndex : int.MaxValue)
-                .CompareTo(order.TryGetValue(right.Scheme, out var rightIndex) ? rightIndex : int.MaxValue));
-            availabilityDirty = true;
-            RefreshVisibility(false);
+            var ready = recipes.Find(recipe => storage.GetItemsCount(recipe.Id) > 0);
+            if (ready != null && OpenRecipe(ready.Id))
+                return;
         }
 
-        internal void Detach()
+        selected = selection.RecipeId is { } savedId ? visibleRecipes.Find(recipe => recipe.Id == savedId) : null;
+        revealSelection = selected != null;
+    }
+
+    internal CraftPurchaseOrigin? PurchaseOrigin(ProduceView view)
+    {
+        if (view != detail || displayed is not { } recipe || panel.Session is not { } session)
+            return null;
+        var (mode, tab) = tabs.CurrentView;
+        return new CraftPurchaseOrigin(panel.AreaData, session.Pointer, recipe.Id, mode, tab);
+    }
+
+    internal bool RestorePurchase(CraftPurchaseOrigin origin)
+    {
+        if (!IsVisible || panel.AreaData.Pointer != origin.Area.Pointer || panel.Session?.Pointer != origin.Session)
+            return false;
+        tabs.RestoreView(origin.View, origin.Tab);
+        return OpenRecipe(origin.RecipeId);
+    }
+
+    private bool OpenRecipe(string id)
+    {
+        var recipe = recipes.Find(entry => entry.Id == id);
+        if (recipe == null)
+            return false;
+        tabs.RevealRecipe(id);
+        if (!visibleRecipes.Contains(recipe) && query.Length > 0)
+            search.ClearForRestore();
+        Select(recipe);
+        revealSelection = true;
+        return true;
+    }
+
+    private void AddCheck(string key, float offset, Action<bool> change)
+    {
+        var rect = CraftUi.Rect(gridFrame, key);
+        var edge = new Vector2(offset, 1);
+        CraftUi.Box(rect, edge, new Vector2(offset + .23f, 1), new Vector2(8, -32), new Vector2(0, -7));
+        var box = CraftUi.Rect(rect, "Checkbox");
+        CraftUi.Box(box, Vector2.zero, Vector2.up, new Vector2(0, 3), new Vector2(20, -2));
+        CraftUi.Image(box, new Color32(159, 176, 180, 255));
+        var inset = CraftUi.Rect(box, "Checkbox center");
+        CraftUi.Stretch(inset, Vector2.one, -Vector2.one);
+        CraftUi.Image(inset, new Color32(10, 14, 16, 255));
+        var checkRect = CraftUi.Rect(inset, "Check");
+        CraftUi.Stretch(checkRect, Vector2.one * 3, -Vector2.one * 3);
+        var check = CraftUi.Image(checkRect, new Color32(167, 195, 205, 255));
+        check.enabled = false;
+        bool enabled = false;
+        CraftUi.Button(rect, Color.clear, () =>
         {
-            if (buildIndex != null)
-                StopCoroutine(buildIndex);
-            buildIndex = null;
-            CloseDetail();
-            CraftPopup.Close(this);
-            if (ReferenceEquals(activeSearch, searchControl))
-                activeSearch = null;
-            searchControl = null;
-            if (searchField != null)
-                searchField.gameObject.SetActive(stockSearchWasActive);
-            searchField = null;
-            if (productionHeader != null)
-                productionHeader.gameObject.SetActive(stockHeaderWasActive);
-            productionHeader = null;
+            enabled = !enabled;
+            check.enabled = enabled;
+            change(enabled);
+            FilterChanged();
+        });
+        var text = CraftUi.Caption(rect, font, ModLocale.Get(key), 18);
+        text.alignment = TextAlignmentOptions.MidlineLeft;
+        text.rectTransform.offsetMin = new Vector2(28, 0);
+    }
+
+    internal static CraftGrid? TryCreate(ProductionPanel panel, ItemUiContext context, ProduceView template,
+        bool allowSearch, ItemsProducerBase producer, RecipeIcons icons, int rows)
+    {
+        var container = panel._container;
+        var header = panel._header;
+        var sorted = panel.GetSortedSchemes(false);
+        if (container == null || header == null || sorted == null)
+            return null;
+
+        var schemes = new List<ProductionScheme>();
+        foreach (var scheme in sorted)
+            if (scheme != null)
+                schemes.Add(scheme);
+        return schemes.Count == 0 ? null : new CraftGrid(panel, context, template, allowSearch, producer,
+            icons, schemes, rows, container, header);
+    }
+
+    internal void AttachViews()
+    {
+        var originalViews = panel._views;
+        var originalList = panel._viewList;
+        try
+        {
+            panel._viewList = null;
+            panel._views = details;
+        }
+        catch
+        {
+            panel._viewList = originalList;
+            panel._views = originalViews;
+            throw;
+        }
+    }
+
+    internal void Search(string? text)
+    {
+        query = text?.Trim() ?? "";
+        FilterChanged();
+    }
+
+    internal void FilterChanged()
+    {
+        RefreshFilter();
+        scroll.StopMovement();
+        content.anchoredPosition = Vector2.zero;
+    }
+
+    private void RefreshFilter()
+    {
+        visibleRecipes.Clear();
+        foreach (var recipe in recipes)
+            if (tabs.Includes(recipe.Id) && (!favoritesOnly || recipe.Scheme.FavoriteScheme) &&
+                (categories?.Matches(recipe) ?? true) && recipe.Matches(query, search.Scope) &&
+                (!availableOnly || IsAvailable(recipe)))
+                visibleRecipes.Add(recipe);
+        if (selected != null && !visibleRecipes.Contains(selected))
             selected = null;
-            foreach (var tile in visibleTiles.Values)
-                tile.Park();
-            foreach (var tile in spareTiles)
-                tile.Park();
-            if (detailHost != null)
-            {
-                detailHost.gameObject.SetActive(false);
-                Destroy(detailHost.gameObject);
-            }
-            detailHost = null;
-            if (stationLayout != null)
-            {
-                stationLayout.spacing = originalSpacing;
-                LayoutRebuilder.MarkLayoutForRebuild((RectTransform)stationLayout.transform);
-            }
-            stationLayout = null;
-            customTabs = null;
-            if (root != null)
-            {
-                root.gameObject.SetActive(false);
-                Destroy(root.gameObject);
-            }
-            root = null;
-            panelStack = null;
-            entries.Clear();
-            filtered.Clear();
-            visibleTiles.Clear();
-            spareTiles.Clear();
-            retired.Clear();
-            tabs.Clear();
-            grid = null;
-            gridVisibility = null;
-            gridSize = null;
-            contents = null;
-            lastGridWidth = 0f;
-            cellSize = CellWidth;
-            columnCount = 1;
-            scroll = null;
-            viewport = null;
-            panel = null;
-            producer = null;
-            itemUi = null;
-            detailTemplate = null;
-            search = string.Empty;
-            category = FilterType.All;
-            favoritesOnly = false;
-            availableOnly = false;
-            indexReady = false;
-            revealStarted = false;
-            iconRevealWaitStarted = 0;
-            nextRefresh = 0f;
-            stashInventory = null;
-        }
+        ResizeContent();
+    }
 
-        private void OnDisable() => Detach();
+    private bool IsAvailable(Recipe recipe)
+    {
+        if (availability.TryGetValue(recipe.Id, out bool available))
+            return available;
 
-        private void LateUpdate()
+        if (inventory == null)
         {
-            if (!indexReady || root == null || viewport == null || grid == null)
-                return;
-
-            FitGridToWidth();
-            if (lastGridWidth <= 0f || viewport.rect.height <= 0f)
-                return;
-
-            if (availabilityDirty && Time.unscaledTime >= nextRefresh)
-            {
-                nextRefresh = Time.unscaledTime + 0.2f;
-                availabilityDirty = false;
-                availabilityRevision++;
-                stashInventory = null;
-                if (availableOnly)
-                    RefreshVisibility(false);
-            }
-
-            if (revealStarted && !ReferenceEquals(selected, shownDetail))
-            {
-                ShowSelected();
-                return;
-            }
-
-            RenderVisibleTiles();
-        }
-
-        private void RenderVisibleTiles()
-        {
-            if (grid == null || viewport == null || gridVisibility == null)
-                return;
-
-            float height = viewport.rect.height;
-            float offset = Mathf.Clamp(grid.anchoredPosition.y, 0f, Mathf.Max(0f, grid.rect.height - height));
-            float step = cellSize + CellGap;
-            int first = Mathf.Min(filtered.Count, Mathf.Max(0, Mathf.FloorToInt((offset - GridTopPadding) / step)) * columnCount);
-            int end = Mathf.Min(filtered.Count, Mathf.Max(0, Mathf.CeilToInt((offset + height - GridTopPadding) / step)) * columnCount);
-            int bufferedFirst = Mathf.Max(0, first - columnCount);
-            int bufferedEnd = Mathf.Min(filtered.Count, end + columnCount);
-            bool opening = !revealStarted;
-            int batchSize = CraftSettings.BatchSize.Value;
-            PrepareArtwork(first, end, opening, batchSize);
-
-            retired.Clear();
-            foreach (var pair in visibleTiles)
-            {
-                int index = pair.Key;
-                if (index < bufferedFirst || index >= bufferedEnd || pair.Value.Entry != filtered[index])
-                    retired.Add(index);
-            }
-            foreach (int index in retired)
-            {
-                var tile = visibleTiles[index];
-                visibleTiles.Remove(index);
-                tile.Recycle();
-                spareTiles.Push(tile);
-            }
-
-            long started = Stopwatch.GetTimestamp();
-            long budget = Stopwatch.Frequency / 400;
-            int remaining = batchSize;
-            bool showPrice = CraftSettings.ShowResultPrice.Value;
-            bool useBackground = CraftSettings.UseItemBackground.Value;
-            bool ready = true;
-
-            UpdateRange(first, end, inViewport: true);
-            if (ready)
-            {
-                UpdateRange(bufferedFirst, first, inViewport: false);
-                UpdateRange(end, bufferedEnd, inViewport: false);
-                if (!gridVisibility.blocksRaycasts)
-                    TryRevealGrid(gridVisibility, first, end);
-            }
-
-            if (ready)
-                revealStarted = true;
-
-            void UpdateRange(int from, int to, bool inViewport)
-            {
-                for (int index = from; index < to; index++)
+            inventory = new Dictionary<string, NativeItems>(StringComparer.Ordinal);
+            var stash = Singleton<HideoutRepresentation>.Instance?.AllStashItems;
+            if (stash != null)
+                foreach (var item in stash)
                 {
-                    var entry = filtered[index];
-                    if (!visibleTiles.TryGetValue(index, out var tile))
-                    {
-                        bool canBuild = remaining > 0 &&
-                            (remaining == batchSize || Stopwatch.GetTimestamp() - started < budget);
-                        if (!canBuild)
-                        {
-                            if (inViewport)
-                                ready = false;
-                            continue;
-                        }
-                        remaining--;
-                        CheckAvailability(entry);
-                        if (spareTiles.Count != 0)
-                            tile = spareTiles.Pop();
-                        else
-                            tile = RecipeTile.Rent(grid, font);
-                        tile.Bind(this, entry, entry == selected, showPrice, useBackground);
-                        visibleTiles.Add(index, tile);
-                    }
-                    else if (CheckAvailability(entry))
-                    {
-                        tile.RefreshStyle();
-                    }
-
-                    float top = GridTopPadding + (index / columnCount) * step;
-                    tile.Place(new Vector2((index % columnCount) * step, -top), cellSize);
-                    float shown = Mathf.Min(top + cellSize, offset + height) - Mathf.Max(top, offset);
-                    tile.SetEdgeFade(Mathf.Clamp01(shown / cellSize));
-
-                    tile.UpdateIcon();
-                    tile.UpdateAppearance(showPrice, useBackground);
+                    if (item == null)
+                        continue;
+                    string id = item.TemplateId.ToString();
+                    if (!inventory.TryGetValue(id, out var items))
+                        inventory[id] = items = new NativeItems();
+                    items.Add(item);
                 }
+        }
+
+        noIngredients ??= new NativeItems();
+        available = true;
+        var requirements = recipe.Scheme.RequiredItems;
+        if (requirements != null)
+            foreach (var requirement in requirements)
+            {
+                if (requirement == null)
+                    continue;
+                requirement.Test(inventory.GetValueOrDefault(requirement.TemplateId, noIngredients));
+                if (requirement.UserItemsCount >= requirement.IntCount)
+                    continue;
+                available = false;
+                break;
+            }
+        return availability[recipe.Id] = available;
+    }
+
+    private void RefreshOrder()
+    {
+        var sorted = panel.GetSortedSchemes(true);
+        if (sorted == null)
+            return;
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var scheme in sorted)
+            if (scheme != null)
+                positions.TryAdd(scheme._id, positions.Count);
+        recipes.Sort((left, right) => positions.GetValueOrDefault(left.Id, int.MaxValue)
+            .CompareTo(positions.GetValueOrDefault(right.Id, int.MaxValue)));
+        if (!categoriesBuilt)
+            nextCategoryRecipe = 0;
+        RefreshFilter();
+    }
+
+    private void ResizeContent()
+    {
+        if (columns == 0)
+            return;
+        int rows = (visibleRecipes.Count + columns - 1) / columns;
+        content.sizeDelta = new Vector2(0, rows == 0 ? 0 : TopPadding + rows * Step - Gap);
+        float end = Mathf.Max(0, content.sizeDelta.y - viewport.rect.height);
+        var position = content.anchoredPosition;
+        if (position.y < 0 || position.y > end)
+            content.anchoredPosition = new Vector2(position.x, Mathf.Clamp(position.y, 0, end));
+    }
+
+    private void UpdateControlsHeight() =>
+        controlsSize.minHeight = controlsSize.preferredHeight = rows * Step - Gap + TopPadding + 12 + 38 + TabBarSlot;
+
+    internal void Tick(int batchSize)
+    {
+        popup.Tick();
+        tabs.Tick(Plugin.DynamicTabWidth, Plugin.FixedTabWidth);
+        if (appearanceRevision != CraftSettings.Revision)
+        {
+            appearanceRevision = CraftSettings.Revision;
+            gridSurface.color = CraftSettings.GridBackground();
+        }
+        UpdateProduction();
+        if (!ReferenceEquals(selected, displayed))
+            ShowSelected();
+
+        var rect = viewport.rect;
+        if (rect.width < 24 || rect.height <= 0)
+            return;
+        int nextColumns = autoFitColumns
+            ? Mathf.Max(1, Mathf.FloorToInt((rect.width + Gap) / (CellSize + Gap)))
+            : Mathf.Min(fixedColumns, Mathf.Max(1, Mathf.FloorToInt((rect.width + Gap) / (24 + Gap))));
+        float nextSize = autoFitColumns ? Mathf.Min(CellSize, rect.width) :
+            Mathf.Clamp(Mathf.Floor((rect.width - (nextColumns - 1) * Gap) / nextColumns), 24, 96);
+        bool resized = cellSize != nextSize;
+        if (columns != nextColumns || resized)
+        {
+            columns = nextColumns;
+            cellSize = nextSize;
+            scroll.scrollSensitivity = Step;
+            UpdateControlsHeight();
+            ResizeContent();
+        }
+        if (revealSelection && !resized)
+        {
+            revealSelection = false;
+            int index = selected != null ? visibleRecipes.IndexOf(selected) : -1;
+            if (index >= 0)
+            {
+                float rowBottom = TopPadding + (index / columns) * Step + cellSize;
+                content.anchoredPosition = new Vector2(0, Mathf.Max(0, rowBottom - rect.height));
             }
         }
 
-        private void TryRevealGrid(CanvasGroup visibility, int first, int end)
+        float offset = Mathf.Clamp(content.anchoredPosition.y, 0, Mathf.Max(0, content.rect.height - rect.height));
+        int first = Mathf.Min(visibleRecipes.Count, Mathf.Max(0, Mathf.FloorToInt((offset - TopPadding) / Step)) * columns);
+        int end = Mathf.Min(visibleRecipes.Count, Mathf.Max(0, Mathf.CeilToInt((offset + rect.height - TopPadding) / Step)) * columns);
+        int bufferedEnd = Mathf.Min(visibleRecipes.Count, end + columns);
+        if (revealStarted == 0)
+            revealStarted = Stopwatch.GetTimestamp();
+        PrepareIcons(first, end, batchSize);
+        var pricing = Plugin.Prices is { Enabled: true } adapter ? adapter : null;
+        bool pricesCanLoad = visibility.blocksRaycasts;
+        bool dimUnfulfilled = CraftSettings.DimUnfulfilled.Value;
+
+        retiredTiles.Clear();
+        foreach (var pair in tiles)
+            if (pair.Key < first || pair.Key >= bufferedEnd || pair.Value.Entry != visibleRecipes[pair.Key])
+                retiredTiles.Add(pair.Key);
+        foreach (int index in retiredTiles)
         {
-            if (iconRevealWaitStarted != 0 && MillisecondsSince(iconRevealWaitStarted) < GridRevealTimeoutMs)
+            var tile = tiles[index];
+            tiles.Remove(index);
+            tile.Hide();
+            freeTiles.Push(tile);
+        }
+
+        long started = Stopwatch.GetTimestamp();
+        int created = 0;
+        bool ready = true;
+        for (int index = first; index < bufferedEnd; index++)
+        {
+            var recipe = visibleRecipes[index];
+            if (!tiles.TryGetValue(index, out var tile))
             {
-                for (int i = first; i < end; i++)
+                if (created >= batchSize || (created > 0 && Stopwatch.GetElapsedTime(started).TotalMilliseconds >= TileBudgetMs))
                 {
-                    var output = filtered[i].Output;
-                    if (!visibleTiles[i].HasIcon && output.Template != null && (!output.IconRequested || output.Icon != null))
-                        return;
+                    ready &= index >= end;
+                    break;
                 }
+                created++;
+                tile = freeTiles.Count > 0 ? freeTiles.Pop() : new RecipeTile(content, font, tabs, Select);
+                tile.Bind(recipe);
+                tiles.Add(index, tile);
             }
 
-            visibility.alpha = 1f;
+            float top = TopPadding + (index / columns) * Step;
+            float shown = Mathf.Min(top + cellSize, offset + rect.height) - Mathf.Max(top, offset);
+            tile.Place(new Vector2((index % columns) * Step, -top), cellSize, Mathf.Clamp01(shown / cellSize));
+            bool? readyToStart = availability.TryGetValue(recipe.Id, out bool available) ? available : null;
+            tile.Refresh(ReferenceEquals(recipe, selected), producer, statusRevision, pricing, readyToStart, dimUnfulfilled);
+            if (index < end && !visibility.blocksRaycasts && !recipe.Artwork.IsReady &&
+                Stopwatch.GetElapsedTime(revealStarted).TotalMilliseconds < RevealTimeoutMs)
+                ready = false;
+        }
+        if (ready && !visibility.blocksRaycasts)
+        {
+            visibility.alpha = 1;
             visibility.blocksRaycasts = true;
         }
-
-        private void PrepareArtwork(int first, int end, bool opening, int batchSize)
+        PrepareCategories(batchSize, started);
+        if (pricesCanLoad && Stopwatch.GetElapsedTime(started).TotalMilliseconds < TileBudgetMs)
         {
-            // Work on the current viewport only. No item requests are made on station hover.
-            long iconStarted = Stopwatch.GetTimestamp();
-            int iconsRequested = 0;
-            for (int recipeIndex = first; recipeIndex < end; recipeIndex++)
-            {
-                var output = filtered[recipeIndex].Output;
-                if (output.IconRequested || output.Template == null)
-                    continue;
+            if (pricing != null)
+                PreparePrices(pricing, first, end);
+            if (dimUnfulfilled || CraftSettings.FulfilledBorderColor.Value.a > 0)
+                PrepareAvailability(first, end, started);
+        }
+    }
 
-                // The engine can do synchronous work before returning the async icon handle.
-                output.RequestIcon();
-                iconsRequested++;
-                if (iconsRequested >= batchSize || MillisecondsSince(iconStarted) >= IconBudgetMs)
+    private void PrepareAvailability(int first, int end, long started)
+    {
+        int checkedCount = 0;
+        for (int index = first; index < end && checkedCount < 8; index++)
+        {
+            var recipe = visibleRecipes[index];
+            if (availability.ContainsKey(recipe.Id))
+                continue;
+            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= TileBudgetMs)
+                break;
+            IsAvailable(recipe);
+            checkedCount++;
+        }
+    }
+
+    private void PreparePrices(CraftPrices pricing, int first, int end)
+    {
+        if (nextPrice < first || nextPrice >= end)
+            nextPrice = first;
+        float now = Time.unscaledTime;
+        for (int i = first; i < end; i++)
+        {
+            int index = nextPrice++;
+            if (nextPrice == end)
+                nextPrice = first;
+            if (pricing.TryRefresh(visibleRecipes[index].Artwork, now))
+                break;
+        }
+    }
+
+    private void UpdateProduction()
+    {
+        float now = Time.unscaledTime;
+        if (now < nextProductionRefresh)
+            return;
+        var changes = events.Consume();
+        if (changes == ProductionChanges.None)
+            return;
+        nextProductionRefresh = now + .15f;
+        if ((changes & ProductionChanges.Inventory) != 0)
+        {
+            inventory = null;
+            availability.Clear();
+        }
+        if ((changes & ProductionChanges.Status) != 0)
+            statusRevision++;
+        if ((changes & ProductionChanges.Order) != 0)
+            RefreshOrder();
+        else if (availableOnly && (changes & ProductionChanges.Inventory) != 0)
+            RefreshFilter();
+    }
+
+    private void PrepareCategories(int limit, long started)
+    {
+        if (categoriesBuilt || categories?.IsAvailable != true ||
+            Stopwatch.GetElapsedTime(started).TotalMilliseconds >= TileBudgetMs)
+            return;
+
+        try
+        {
+            int prepared = 0;
+            while (nextCategoryRecipe < recipes.Count)
+            {
+                var recipe = recipes[nextCategoryRecipe++];
+                var art = recipe.Artwork;
+                if (art.CategoryMask < 0)
+                {
+                    art.CategoryMask = categories.Classify(recipe.Scheme.endProduct);
+                    prepared++;
+                }
+                categoryMask |= art.CategoryMask;
+                if (prepared >= limit || Stopwatch.GetElapsedTime(started).TotalMilliseconds >= TileBudgetMs)
                     break;
             }
-            var pricing = CraftPricing.Instance;
-            bool prices = CraftSettings.ShowResultPrice.Value;
-            bool colors = CraftSettings.UseItemBackground.Value;
-            if (pricing != null && (prices || colors))
+            if (nextCategoryRecipe == recipes.Count)
             {
-                long started = Stopwatch.GetTimestamp();
-                float now = Time.unscaledTime;
-                int limit = opening ? 4 : 2;
-                for (int pass = 0; pass < limit; pass++)
-                {
-                    RecipeOutput? candidate = null;
-                    for (int i = first; i < end; i++)
-                    {
-                        var output = filtered[i].Output;
-                        if (output.LastQuoteFrame != Time.frameCount && output.NextQuoteAt <= now &&
-                            (candidate == null || output.NextQuoteAt < candidate.NextQuoteAt) &&
-                            ((prices && !output.PriceComplete) || (colors && !output.ColorComplete)))
-                            candidate = output;
-                    }
-                    if (candidate == null)
-                        break;
-
-                    candidate.NextQuoteAt = now + 0.35f;
-                    candidate.LastQuoteFrame = Time.frameCount;
-                    pricing.Refresh(candidate, prices && !candidate.PriceComplete, colors && !candidate.ColorComplete);
-                    if (CraftPricing.Instance == null || MillisecondsSince(started) >= PriceBudgetMs)
-                        break;
-                }
+                categories.Build(gridFrame, font, context.Tooltip, categoryMask, FilterChanged);
+                categoriesBuilt = true;
             }
         }
-
-        private void FitGridToWidth()
+        catch (Exception error)
         {
-            if (grid == null || gridSize == null || root == null || panelStack == null)
-                return;
-
-            float width = grid.rect.width + PanelRightExtension - panelStack.offsetMax.x;
-            if (width <= 0f || Mathf.Approximately(lastGridWidth, width))
-                return;
-
-            lastGridWidth = width;
-            if (CraftSettings.AutoFitColumns.Value)
-            {
-                columnCount = Mathf.Max(1, Mathf.FloorToInt((width + CellGap) / (CellWidth + CellGap)));
-                cellSize = CellWidth;
-                float usedWidth = columnCount * (CellWidth + CellGap) - CellGap;
-                float inset = Mathf.Clamp(width - usedWidth - 5f, 0f, 20f);
-                panelStack.offsetMax = new Vector2(PanelRightExtension - inset, 0f);
-            }
-            else
-            {
-                panelStack.offsetMax = new Vector2(PanelRightExtension, 0f);
-                columnCount = CraftSettings.ColumnCount.Value;
-                cellSize = Mathf.Clamp(Mathf.Floor((width - (columnCount - 1) * CellGap) / columnCount), 24f, 96f);
-                gridSize.minHeight = gridSize.preferredHeight = GridHeight(cellSize);
-                var layout = root.GetComponent<LayoutElement>();
-                layout.minHeight = layout.preferredHeight = 48f + GridHeight(cellSize);
-            }
-            ResizeContent();
+            Plugin.Report(error);
+            categories = null;
+            viewport.offsetMin = new Vector2(7, 6);
         }
+    }
 
-        private void ResizeContent()
+    private void PrepareIcons(int first, int end, int limit)
+    {
+        int requested = 0;
+        for (int index = first; index < end; index++)
         {
-            if (grid == null)
-                return;
-
-            int rows = (filtered.Count + columnCount - 1) / columnCount;
-            grid.sizeDelta = new Vector2(0f, rows == 0 ? 0f : GridTopPadding + rows * (cellSize + CellGap) - CellGap);
+            var artwork = visibleRecipes[index].Artwork;
+            if (artwork.Requested)
+                continue;
+            if (!icons.TryRequest(artwork) || ++requested >= limit)
+                break;
         }
+    }
 
-        private static float GridHeight(float cell) =>
-            45f + GridTopPadding + (cell + CellGap) * CraftSettings.RowCount.Value - CellGap;
+    private void Select(Recipe recipe)
+    {
+        selected = recipe;
+        selection.RecipeId = recipe.Id;
+    }
 
-        private bool CheckAvailability(RecipeEntry entry)
+    private void ShowSelected()
+    {
+        CloseDetail();
+        if (selected == null)
+            return;
+
+        detail = Object.Instantiate(template, detailHost, false);
+        detail.gameObject.SetActive(true);
+        detail.Show(context, panel.InventoryController, selected.Scheme, producer, start, collect, allowSearch);
+        detail.add_OnUpdateFavoriteSchemesList(favoriteChanged);
+        details.Add(selected.Scheme, detail);
+        displayed = selected;
+    }
+
+    private void CloseDetail()
+    {
+        details.Clear();
+        displayed = null;
+        if (detail == null)
+            return;
+
+        var old = detail;
+        detail = null;
+        try
         {
-            if (producer == null || entry.AvailabilityRevision == availabilityRevision)
-                return false;
+            old.remove_OnUpdateFavoriteSchemesList(favoriteChanged);
+            old.Close();
+        }
+        finally
+        {
+            old.gameObject.SetActive(false);
+            Object.Destroy(old.gameObject);
+        }
+    }
 
-            entry.AvailabilityRevision = availabilityRevision;
-            stashInventory ??= Singleton<HideoutRepresentation>.Instance.AllStashItems.ToLookup(item => item.TemplateId);
-            bool available = true;
-            foreach (var requirement in entry.Scheme.RequiredItems)
-            {
-                requirement.Test(stashInventory[new MongoID(requirement.TemplateId)]);
-                available &= requirement.UserItemsCount >= requirement.IntCount;
-            }
-            entry.Available = available;
-            entry.Complete = producer.CompleteItemsStorage?.GetItemsCount(entry.Scheme._id) > 0;
-            entry.Producing = producer.ProducingItems?.ContainsKey(entry.Scheme._id) == true;
+    internal void RestoreStockView()
+    {
+        if (panel != null && panel.isActiveAndEnabled && template != null)
+            panel.ShowProduceView(context, template, allowSearch, producer);
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+            return;
+        disposed = true;
+        try
+        {
+            try { events.Dispose(); }
+            finally { CloseDetail(); }
+        }
+        finally { DestroyLayout(); }
+    }
+
+    private void DestroyLayout()
+    {
+        tabs?.Dispose();
+        popup.Dispose();
+        if (header != null)
+            header.gameObject.SetActive(headerWasActive);
+        if (stockSearch != null)
+            stockSearch.gameObject.SetActive(stockSearchWasActive);
+        Destroy(root);
+
+        static void Destroy(RectTransform rect)
+        {
+            if (rect == null)
+                return;
+            rect.gameObject.SetActive(false);
+            Object.Destroy(rect.gameObject);
+        }
+    }
+}
+
+internal sealed record Recipe(ProductionScheme Scheme, RecipeArtwork Artwork)
+{
+    internal string Id { get; } = Scheme._id;
+    internal int Count { get; } = Scheme.count;
+    private string[]? components;
+
+    internal bool Matches(string query, CraftSearchScope scope)
+    {
+        if (query.Length == 0)
             return true;
-        }
+        if (scope != CraftSearchScope.Components && (MatchesText(Artwork.Name) || MatchesText(Artwork.ShortName)))
+            return true;
+        if (scope == CraftSearchScope.Result)
+            return false;
+        components ??= ReadComponents();
+        return components.Any(MatchesText);
 
-        private void TightenStationLayout(RectTransform container)
-        {
-            stationLayout = container.GetComponentsInParent<VerticalLayoutGroup>()
-                .FirstOrDefault(layout => layout.spacing > 20f &&
-                    layout.GetComponentInChildren<DescriptionPanel>(true) != null &&
-                    layout.GetComponentInChildren<BonusesPanel>(true) != null);
-            if (stationLayout == null)
-                return;
+        bool MatchesText(string text) => text.Contains(query, StringComparison.CurrentCultureIgnoreCase);
+    }
 
-            originalSpacing = stationLayout.spacing;
-            stationLayout.spacing = Mathf.Max(16f, originalSpacing - 25f);
-            LayoutRebuilder.MarkLayoutForRebuild((RectTransform)stationLayout.transform);
-        }
-
-        private void ReserveDetails(RectTransform container, ProduceView template)
-        {
-            detailHost = NewRect("Selected recipe slot", container);
-            var reservation = detailHost.gameObject.AddComponent<LayoutElement>();
-            reservation.flexibleWidth = 1f;
-            float templateHeight = template.transform is RectTransform templateRect
-                ? Mathf.Max(templateRect.rect.height, LayoutUtility.GetPreferredHeight(templateRect)) : 0f;
-            reservation.minHeight = Mathf.Max(128f, templateHeight);
-            var layout = detailHost.gameObject.AddComponent<VerticalLayoutGroup>();
-            layout.childControlWidth = layout.childControlHeight = true;
-            layout.childForceExpandWidth = true;
-            layout.childForceExpandHeight = false;
-        }
-
-        private void BuildPanel(RectTransform container)
-        {
-            root = NewRect("Hideout Craft Tabs layout", container);
-            var layout = root.gameObject.AddComponent<LayoutElement>();
-            layout.flexibleWidth = 1f;
-            layout.minHeight = layout.preferredHeight = 48f + GridHeight(CellWidth);
-            var stack = panelStack = NewRect("Tabs and recipes", root);
-            Stretch(stack, new Vector2(-8f, 0f), new Vector2(PanelRightExtension, 0f));
-            var stackLayout = stack.gameObject.AddComponent<VerticalLayoutGroup>();
-            stackLayout.spacing = 6f;
-            stackLayout.childControlHeight = stackLayout.childControlWidth = true;
-            stackLayout.childForceExpandHeight = false;
-            stackLayout.childForceExpandWidth = true;
-
-            customTabs = CraftTabBar.Create(stack);
-            var panelFrame = NewRect("Recipe grid frame", stack);
-            gridSize = panelFrame.gameObject.AddComponent<LayoutElement>();
-            gridSize.minHeight = gridSize.preferredHeight = GridHeight(CellWidth);
-            CraftUi.Panel(panelFrame, CraftSettings.GridBackground(), rounded: true);
-
-            var inside = NewRect("Recipe grid contents", panelFrame);
-            contents = inside;
-            Stretch(inside, new Vector2(1f, 1f), new Vector2(-1f, -1f));
-            AddToggle(inside, CraftSettings.Text("favorites"), 7f, value => favoritesOnly = value);
-            AddToggle(inside, CraftSettings.Text("available"), 228f, value => availableOnly = value);
-            if (searchField != null)
+    private string[] ReadComponents()
+    {
+        var names = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase);
+        var required = Scheme.RequiredItems;
+        if (required != null)
+            foreach (var requirement in required)
             {
-                stockSearchWasActive = searchField.gameObject.activeSelf;
-                searchField.gameObject.SetActive(false);
-            }
-            searchControl = activeSearch = CraftSearch.Create(this, inside, font, search);
-
-            var area = NewRect("Recipe grid scroll area", inside);
-            Stretch(area, new Vector2(48f, 6f), new Vector2(-7f, -38f));
-            scroll = area.gameObject.AddComponent<ScrollRect>();
-            scroll.horizontal = false;
-            scroll.movementType = ScrollRect.MovementType.Clamped;
-            scroll.scrollSensitivity = 32f;
-            Fill(area.gameObject, Color.clear, true);
-
-            viewport = NewRect("Recipe grid viewport", area);
-            Stretch(viewport, Vector2.zero, new Vector2(-12f, 0f));
-            viewport.gameObject.AddComponent<RectMask2D>();
-            var bar = NewRect("Recipe scrollbar", area);
-            bar.anchorMin = new Vector2(1f, 0f);
-            bar.anchorMax = Vector2.one;
-            bar.offsetMin = new Vector2(-6f, 0f);
-            bar.offsetMax = Vector2.zero;
-            var scrollbar = bar.gameObject.AddComponent<Scrollbar>();
-            scrollbar.direction = Scrollbar.Direction.BottomToTop;
-            var handle = NewRect("Handle", bar);
-            Stretch(handle, Vector2.zero, Vector2.zero);
-            scrollbar.targetGraphic = Fill(handle.gameObject, new Color32(175, 190, 200, 255), true);
-            scrollbar.handleRect = handle;
-
-            grid = NewRect("Recipe tiles", viewport);
-            grid.anchorMin = new Vector2(0f, 1f);
-            grid.anchorMax = Vector2.one;
-            grid.pivot = new Vector2(0f, 1f);
-            grid.sizeDelta = Vector2.zero;
-            gridVisibility = grid.gameObject.AddComponent<CanvasGroup>();
-            gridVisibility.alpha = 0f;
-            gridVisibility.blocksRaycasts = false;
-            scroll.viewport = viewport;
-            scroll.content = grid;
-            scroll.verticalScrollbar = scrollbar;
-            scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.AutoHide;
-        }
-
-        private void BuildCategories(FilterPanel stash, FilterPanel.FilterRule[] nativeRules)
-        {
-            var railViewport = NewRect("Recipe category viewport", contents!);
-            railViewport.anchorMin = Vector2.zero;
-            railViewport.anchorMax = Vector2.up;
-            railViewport.offsetMin = new Vector2(7f, 6f);
-            railViewport.offsetMax = new Vector2(43f, -38f);
-            railViewport.gameObject.AddComponent<RectMask2D>();
-            Fill(railViewport.gameObject, Color.clear, true);
-            var rail = NewRect("Recipe category tabs", railViewport);
-            PlaceTopLeft(rail, 0f, 0f, 36f, 0f);
-            int visible = 0;
-            foreach (var type in Categories)
-            {
-                var nativeIndex = Array.FindIndex(nativeRules, rule => rule.Type == type);
-                if (nativeIndex < 0 || stash._filterTabs[nativeIndex] == null)
+                if (requirement == null || string.IsNullOrWhiteSpace(requirement.TemplateId))
                     continue;
-                if (type != FilterType.All && !entries.Any(entry => MatchesCategory(entry, type)))
-                    continue;
-
-                var tab = Instantiate(stash._filterTabs[nativeIndex], rail, false);
-                tab.name = type.ToString();
-                var rect = (RectTransform)tab.transform;
-                PlaceTopLeft(rect, 0f, visible++ * 35f, 36f, 32f);
-                tab.enabled = false;
-                tab.SetInteractable(true);
-                var input = tab.gameObject.AddComponent<RecipePointer>();
-                input.Bind(() => SelectCategory(type), () => type.ToString().Localized(), tab.Hover);
-                tab.gameObject.SetActive(true);
-                tabs.Add(type, tab);
+                var id = new MongoID(requirement.TemplateId);
+                names.Add(id.LocalizedName());
+                names.Add(id.LocalizedShortName());
             }
-            rail.sizeDelta = new Vector2(36f, Mathf.Max(0f, visible * 35f - 3f));
-            var railScroll = railViewport.gameObject.AddComponent<ScrollRect>();
-            railScroll.horizontal = false;
-            railScroll.movementType = ScrollRect.MovementType.Clamped;
-            railScroll.scrollSensitivity = 20f;
-            railScroll.viewport = railViewport;
-            railScroll.content = rail;
-            foreach (var tab in tabs)
-                tab.Value.UpdateVisual(tab.Key == FilterType.All, false);
-        }
-
-        private void SelectCategory(FilterType type)
-        {
-            category = type;
-            foreach (var tab in tabs)
-                tab.Value.UpdateVisual(tab.Key == category, false);
-            RefreshVisibility(true);
-        }
-
-        private void AddToggle(RectTransform parent, string caption, float x, Action<bool> setValue)
-        {
-            var row = NewRect(caption, parent);
-            PlaceTopLeft(row, x, 6f, 206f, 24f);
-            var toggle = row.gameObject.AddComponent<Toggle>();
-            var background = NewRect("Checkbox", row);
-            PlaceTopLeft(background, 0f, 3f, 20f, 20f);
-            var frame = Fill(background.gameObject, TextColor, true);
-            CraftUi.UseBorderOnly(frame);
-            toggle.targetGraphic = frame;
-            var center = NewRect("Checkbox background", background);
-            Stretch(center, new Vector2(1f, 1f), new Vector2(-1f, -1f));
-            Fill(center.gameObject, Panel);
-            var check = NewRect("Check", center);
-            Stretch(check, new Vector2(3f, 3f), new Vector2(-3f, -3f));
-            toggle.graphic = Fill(check.gameObject, TextColor);
-            toggle.isOn = false;
-            toggle.navigation = new Navigation { mode = Navigation.Mode.None };
-            var label = NewRect("Label", row);
-            Stretch(label, new Vector2(28f, 0f), Vector2.zero);
-            var text = label.gameObject.AddComponent<TextMeshProUGUI>();
-            text.font = font;
-            text.text = caption;
-            text.color = TextColor;
-            text.fontSize = 18f;
-            text.alignment = TextAlignmentOptions.MidlineLeft;
-            text.raycastTarget = true;
-            toggle.onValueChanged.AddListener(value =>
-            {
-                setValue(value);
-                RefreshVisibility(true);
-            });
-        }
-
-        private void RefreshVisibility(bool resetScroll, bool waitForIcons = true)
-        {
-            if (!indexReady || root == null)
-                return;
-
-            if (resetScroll)
-                iconRevealWaitStarted = waitForIcons ? Stopwatch.GetTimestamp() : 0;
-
-            var scope = searchControl?.Scope ?? CraftSearchScope.Result;
-            filtered.Clear();
-            foreach (var entry in entries)
-            {
-                if ((customTabs != null && !customTabs.Includes(entry.Scheme)) ||
-                    (favoritesOnly && !entry.Scheme.FavoriteScheme) || !MatchesCategory(entry, category) ||
-                    !entry.Contains(search, scope))
-                    continue;
-                if (availableOnly)
-                {
-                    CheckAvailability(entry);
-                    if (!entry.Available)
-                        continue;
-                }
-                filtered.Add(entry);
-            }
-
-            if (selected != null && !filtered.Contains(selected))
-            {
-                selected = null;
-            }
-            ResizeContent();
-            if (resetScroll && scroll != null && grid != null)
-            {
-                scroll.StopMovement();
-                grid.anchoredPosition = Vector2.zero;
-                if (gridVisibility != null)
-                {
-                    gridVisibility.alpha = 0f;
-                    gridVisibility.blocksRaycasts = false;
-                }
-            }
-        }
-
-        private static int Classify(RecipeOutput output)
-        {
-            if (output.Template == null)
-                return 0;
-
-            MongoID candidate = output.Id;
-            Type? itemType = null;
-            var templates = Singleton<ItemFactory>.Instance.ItemTemplates;
-            for (int level = 0; level < 32; level++)
-            {
-                if (JsonTypes.TypeTable.TryGetValue(candidate, out itemType))
-                    break;
-                if (!templates.TryGetValue(candidate, out var template) || template.ParentId is not MongoID parent)
-                    break;
-                candidate = parent;
-            }
-            if (itemType == null)
-                return 0;
-
-            int mask = 0;
-            foreach (var type in Categories)
-            {
-                if (CategoryFields.Types.TryGetValue(type, out var matches) &&
-                    matches.Any(check => check.IsAssignableFrom(itemType)))
-                    mask |= 1 << (int)type;
-            }
-            return mask;
-        }
-
-        private static bool MatchesCategory(RecipeEntry entry, FilterType type) => type == FilterType.All ||
-            (entry.Output.CategoryMask >= 0 && (entry.Output.CategoryMask & (1 << (int)type)) != 0);
-
-        internal void Select(RecipeEntry entry)
-        {
-            selected = entry;
-        }
-
-        private void RefreshSelection()
-        {
-            foreach (var tile in visibleTiles.Values)
-                tile.SetSelected(ReferenceEquals(selected, tile.Entry));
-        }
-
-        private void ShowSelected()
-        {
-            RefreshSelection();
-            if (ReferenceEquals(shownDetail, selected))
-                return;
-
-            CloseDetail();
-            if (selected == null || detailHost == null || panel == null || itemUi == null || producer == null ||
-                detailTemplate == null)
-                return;
-
-            detail = Instantiate(detailTemplate, detailHost, false);
-            detail.gameObject.SetActive(true);
-            detail.Show(itemUi, panel.InventoryController, selected.Scheme, producer,
-                panel.StartProducing, panel.GetProducedItems, allowSearch);
-            detail.OnUpdateFavoriteSchemesList += panel.FavoriteSchemeUpdatedHandler;
-            Details.Add(selected.Scheme, detail);
-            shownDetail = selected;
-        }
-
-        private void CloseDetail()
-        {
-            Details.Clear();
-            shownDetail = null;
-            if (detail == null)
-                return;
-
-            if (panel != null)
-                detail.OnUpdateFavoriteSchemesList -= panel.FavoriteSchemeUpdatedHandler;
-            detail.Close();
-            detail.gameObject.SetActive(false);
-            Destroy(detail.gameObject);
-            detail = null;
-        }
-
-        internal static RectTransform NewRect(string name, Transform parent)
-        {
-            var rect = (RectTransform)new GameObject(name, typeof(RectTransform)).transform;
-            rect.SetParent(parent, false);
-            return rect;
-        }
-
-        internal static void Stretch(RectTransform rect, Vector2 min, Vector2 max)
-        {
-            rect.anchorMin = Vector2.zero;
-            rect.anchorMax = Vector2.one;
-            rect.offsetMin = min;
-            rect.offsetMax = max;
-        }
-
-        private static void PlaceTopLeft(RectTransform rect, float x, float y, float width, float height)
-        {
-            rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
-            rect.anchoredPosition = new Vector2(x, -y);
-            rect.sizeDelta = new Vector2(width, height);
-        }
-
-        internal static Image Fill(GameObject target, Color color, bool raycast = false)
-        {
-            var image = target.AddComponent<Image>();
-            image.color = color;
-            image.raycastTarget = raycast;
-            return image;
-        }
-
-        private static double MillisecondsSince(long start) => (Stopwatch.GetTimestamp() - start) * 1000d / Stopwatch.Frequency;
-
-        private sealed class CategoryRules
-        {
-            private FilterPanel.FilterRule[]? rules;
-            internal FilterPanel.FilterRule[]? Rules
-            {
-                get
-                {
-                    if (rules != null)
-                        return rules;
-
-                    rules = AccessTools.Field(typeof(FilterPanel), "_filterRules")?.GetValue(null) as FilterPanel.FilterRule[];
-                    if (rules == null)
-                        return null;
-                    var byType = rules.Select(rule => (rule.Type,
-                        Types: AccessTools.Field(rule.GetType(), "_types")?.GetValue(rule) as Type[]))
-                        .Where(rule => rule.Types != null);
-                    foreach (var group in byType.GroupBy(rule => rule.Type))
-                        Types.Add(group.Key, group.SelectMany(rule => rule.Types!).Distinct().ToArray());
-                    return rules;
-                }
-            }
-            internal readonly Dictionary<FilterType, Type[]> Types = new();
-        }
+        return names.ToArray();
     }
 }
