@@ -14,7 +14,7 @@ Search within the current tab, or across all recipes when **All** is selected. Y
 
 ## Installation
 
-1. Download `HideoutCraftTabs-1.0.0-SPT-5.0.0.zip`. [GitHub Releases](https://github.com/Moxxaart/HideoutCraftTabs/releases)
+1. Download `HideoutCraftTabs-1.0.1-SPT-5.0.0.zip`. [GitHub Releases](https://github.com/Moxxaart/HideoutCraftTabs/releases)
 2. Close the game and extract the archive into your **SPT 5.0.0** root folder, merging the `BepInEx` folders.
 3. Start the game and open any hideout station with crafting recipes.
 

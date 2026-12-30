@@ -1,3 +1,4 @@
+using EFT.InputSystem;
 using EFT.UI;
 using TMPro;
 using UnityEngine;
@@ -65,8 +66,9 @@ internal sealed class CraftPointer
 internal sealed class CraftPopup : IDisposable
 {
     private RectTransform? canvas;
-    internal TMP_InputField? Editor { get; set; }
-    internal bool IsEditing => Editor != null && Editor.isFocused;
+    private Action? submitEditor;
+    private int handledFrame = -1;
+    internal bool IsEditing => submitEditor != null || handledFrame == Time.frameCount;
 
     internal RectTransform Open(Vector2 screen, Vector2 size)
     {
@@ -86,15 +88,49 @@ internal sealed class CraftPopup : IDisposable
         return popup;
     }
 
+    internal void BindEditor(TMP_InputField input, Action submit)
+    {
+        submitEditor = submit;
+        UnityEngine.Events.UnityAction<string> onSubmit = new Action<string>(_ => TryHandleCommand(ECommand.Enter));
+        input.onSubmit.AddListener(onSubmit);
+    }
+
+    internal bool TryHandleCommand(ECommand command)
+    {
+        if (command is not (ECommand.Enter or ECommand.Escape))
+            return false;
+
+        // TMP can submit before the hideout sees the same Enter. Keep consuming it after the popup closes.
+        if (handledFrame == Time.frameCount)
+            return true;
+        if (canvas == null || (command == ECommand.Enter && submitEditor == null))
+            return false;
+
+        handledFrame = Time.frameCount;
+        try
+        {
+            if (command == ECommand.Escape)
+                Dispose();
+            else
+                submitEditor!.Invoke();
+        }
+        catch (Exception error) { Plugin.Report(error); }
+        return true;
+    }
+
     internal void Tick()
     {
-        if (canvas != null && Input.GetKeyDown(KeyCode.Escape))
-            Dispose();
+        if (canvas == null)
+            return;
+        if (Input.GetKeyDown(KeyCode.Escape))
+            TryHandleCommand(ECommand.Escape);
+        else if (submitEditor != null && (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter)))
+            TryHandleCommand(ECommand.Enter);
     }
 
     public void Dispose()
     {
-        Editor = null;
+        submitEditor = null;
         if (canvas == null)
             return;
         canvas.gameObject.SetActive(false);

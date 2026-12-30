@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Comfort.Common;
 using EFT;
 using EFT.Hideout;
+using EFT.InputSystem;
 using EFT.InventoryLogic;
 using EFT.UI;
 using Il2CppInterop.Runtime.InteropTypes;
@@ -202,6 +203,7 @@ internal sealed class CraftGrid : IDisposable
     internal IntPtr PanelId => panel.Pointer;
     internal bool IsVisible => !disposed && panel != null && root != null && root.gameObject.activeInHierarchy;
     internal bool IsEditing => IsVisible && (popup.IsEditing || search.IsFocused);
+    internal bool TryHandlePopupCommand(ECommand command) => IsVisible && popup.TryHandleCommand(command);
 
     private void OpenInitialRecipe()
     {

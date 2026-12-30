@@ -2,6 +2,7 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Unity.IL2CPP;
 using EFT.Hideout;
+using EFT.InputSystem;
 using EFT.UI;
 using HarmonyLib;
 using UnityEngine;
@@ -15,7 +16,7 @@ namespace HideoutCraftTabs;
 public sealed class Plugin : BasePlugin
 {
     public const string Id = "com.moxxaart.hideoutcrafttabs";
-    public const string Version = "1.0.0";
+    public const string Version = "1.0.1";
 
     private static Plugin instance = null!;
     private readonly Dictionary<IntPtr, CraftGrid> grids = [];
@@ -263,6 +264,26 @@ public sealed class Plugin : BasePlugin
     private static class CameraInputPatch
     {
         private static bool Prefix() => !instance.grids.Values.Any(grid => grid.IsEditing);
+    }
+
+    [HarmonyPatch(typeof(HideoutScreenOverlay), nameof(HideoutScreenOverlay.TranslateCommand))]
+    private static class PopupInputPatch
+    {
+        private static bool Prefix(ECommand __0, ref InputNode.ETranslateResult __result)
+        {
+            if (__0 is not (ECommand.Enter or ECommand.Escape))
+                return true;
+
+            foreach (var grid in instance.grids.Values)
+            {
+                if (!grid.TryHandlePopupCommand(__0))
+                    continue;
+
+                __result = InputNode.ETranslateResult.Block;
+                return false;
+            }
+            return true;
+        }
     }
 
     [HarmonyPatch(typeof(FreeSpaceCameraMover), nameof(FreeSpaceCameraMover.Rotate))]

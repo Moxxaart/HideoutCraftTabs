@@ -301,14 +301,12 @@ internal sealed class CraftTabs : IDisposable
             32, fontSize: 19);
         input.selectionColor = new Color32(39, 79, 103, 255);
         input.SetTextWithoutNotify(tab?.Name ?? "");
-        popup.Editor = input;
         string? color = CraftTabColors.StoredOption(tab);
+        popup.BindEditor(input, Commit);
         var save = CraftUi.Place(menu, "Save", 211, 8, 34, 36);
         CraftUi.Button(save, CraftUi.Selection, Commit, framed: true);
         CraftUi.Caption(save, font, "✓", 22);
         CraftUi.Tooltip(save, tooltip, ModLocale.Get("save_tab"));
-        UnityEngine.Events.UnityAction<string> submit = new Action<string>(_ => Commit());
-        input.onSubmit.AddListener(submit);
 
         var remove = CraftUi.Place(menu, tab == null ? "Cancel" : "Delete", 253, 8, 34, 36);
         CraftUi.Button(remove, tab == null ? CraftUi.Control : new Color32(66, 29, 34, 255), Delete, framed: true);
